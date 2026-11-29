@@ -25,6 +25,11 @@ OUTCOME_ERROR = "ERROR"
 
 MSG_TLS_VERIFY = "TLS sertifika doğrulaması başarısız; bağlantı kurulmadı (doğrulama gevşetilmez)."
 MSG_TLS_HANDSHAKE = "TLS el sıkışması başarısız; değerlendirme tamamlanamadı."
+# R8: el sıkışma hatasının nedeni ayırt edilir — hiçbiri güvensiz seçeneklerin kapalı olduğunu kanıtlamaz
+MSG_TLS_SERVER_REJECTED = ("TLS el sıkışması sunucu tarafından reddedildi (teklif edilen TLS 1.2+ "
+                           "parametreleri); değerlendirme tamamlanamadı.")
+MSG_TLS_LOCAL_RESTRICTION = ("TLS parametreleri yerel istemcinin izin verdiği aralıkta anlaşılamadı "
+                             "(yerel OpenSSL kısıtı); değerlendirme tamamlanamadı.")
 MSG_TIMEOUT = "Hedef zaman aşımına uğradı; değerlendirme tamamlanamadı."
 MSG_CONNECTION = "Hedefe bağlanılamadı; değerlendirme tamamlanamadı."
 MSG_RESOLUTION = "Hedef host çözümlenemedi; değerlendirme tamamlanamadı."
@@ -35,7 +40,7 @@ MSG_PAGE_UNAVAILABLE = "Ana sayfa alınamadı"
 MSG_TLS_NOT_APPLICABLE = "SSL ayrıntıları için https:// ile tarayın"
 
 PUBLIC_FAILURE_MESSAGES = frozenset({
-    MSG_TLS_VERIFY, MSG_TLS_HANDSHAKE, MSG_TIMEOUT, MSG_CONNECTION, MSG_RESOLUTION,
+    MSG_TLS_VERIFY, MSG_TLS_HANDSHAKE, MSG_TLS_SERVER_REJECTED, MSG_TLS_LOCAL_RESTRICTION, MSG_TIMEOUT, MSG_CONNECTION, MSG_RESOLUTION,
     MSG_UNEXPECTED, MSG_GENERIC, MSG_PAGE_UNAVAILABLE, MSG_TLS_NOT_APPLICABLE,
     OUTBOUND_BLOCKED_MESSAGE,
 })
