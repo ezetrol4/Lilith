@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from .credential_guard import credential_endpoint_reason, credential_form_reason, not_assessed_finding
+from .probe_boundary import default_skip_findings, require_flags
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
 
@@ -120,11 +121,15 @@ def _extract_snippet(body: str, marker: str, width: int = 150) -> str:
 
 class NoSqlInjectionScanner(Scanner):
     def __init__(self, session: requests.Session | None = None, timeout: float = 10.0,
-                 max_forms: int = 3, max_fields_per_form: int = 3):
+                 max_forms: int = 3, max_fields_per_form: int = 3, *, active_probes: bool = False):
+        # V1.1 R2 (CLAUDE.md §5): varsayılan taramada HİÇBİR NoSQL payload'ı gönderilmez
+        # (form — GET dahil —, URL parametresi, JSON). Yalnızca kodla (kontrollü lab / test) açılır.
+        require_flags(active_probes)
         self._external_session   = session
         self.timeout             = timeout
         self.max_forms           = max_forms
         self.max_fields_per_form = max_fields_per_form
+        self.active_probes       = active_probes
 
     def _make_session(self) -> SafeSession:
         if self._external_session:
@@ -494,6 +499,14 @@ class NoSqlInjectionScanner(Scanner):
             title="forms_detected",
             evidence=str(len(forms)),
         ))
+
+        if not self.active_probes:
+            # Varsayılan sınır (R2): yalnızca pasif keşif; atlanan yüzeyler NOT_ASSESSED
+            skipped, _ = default_skip_findings(
+                target=target, forms=forms, max_forms=self.max_forms, technique="NoSQL enjeksiyonu",
+                json_endpoint=self._looks_like_nosql_endpoint(target))
+            result.findings.extend(skipped)
+            return result
 
         # URL parametrelerini test et
         self._test_url_params(target, session, result)

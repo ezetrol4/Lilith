@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from .credential_guard import credential_endpoint_reason, credential_form_reason, not_assessed_finding
+from .probe_boundary import default_skip_findings, not_executed_finding, require_flags
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
 
@@ -204,11 +205,19 @@ def _extract_error_snippet(body: str, width: int = 150) -> str:
 
 class SqlInjectionScanner(Scanner):
     def __init__(self, session: requests.Session | None = None, timeout: float = 10.0,
-                 max_forms: int = 3, max_fields_per_form: int = 3):
+                 max_forms: int = 3, max_fields_per_form: int = 3, *,
+                 active_probes: bool = False, time_based_probes: bool = False):
+        # V1.1 R1/R2 (CLAUDE.md §5): varsayılan taramada HİÇBİR SQL payload'ı gönderilmez
+        # (form — GET dahil —, URL parametresi, JSON). Zaman bazlı yoklamalar (SLEEP/WAITFOR/
+        # pg_sleep; `OR SLEEP` satır başına çalışır) ayrıca kapalıdır. İkisi de yalnızca kodla
+        # (kontrollü lab / test) açılır — API alanı, ayar veya ortam değişkeni açamaz.
+        require_flags(active_probes, time_based_probes=time_based_probes)
         self._external_session   = session
         self.timeout             = timeout
         self.max_forms           = max_forms
         self.max_fields_per_form = max_fields_per_form
+        self.active_probes       = active_probes
+        self.time_based_probes   = time_based_probes
 
     def _make_session(self) -> SafeSession:
         if self._external_session:
@@ -380,29 +389,45 @@ class SqlInjectionScanner(Scanner):
         ).ratio()
         return ratio < _BOOL_DIFF_THRESHOLD
 
+    def _timed_submit(self, url: str, method: str, data: dict,
+                      session: requests.Session) -> tuple[requests.Response | None, float]:
+        t0  = time.time()
+        res = self._submit(url, method, data, session, timeout=self.timeout)
+        return res, time.time() - t0
+
     def _test_time_based(self, url: str, method: str, details: dict,
                          field: str, baseline: float, session: requests.Session, result: ScanResult) -> bool:
+        """Yalnızca time_based_probes=True iken çağrılır (kontrollü lab).
+
+        Gecikme kanıtı için YANIT şarttır: zaman aşımı / ağ hatası (`None`) gecikme değildir.
+        Referans, aynı uç noktaya aynı alanla gönderilen zararsız değerin yanıt süresidir
+        (yalnızca sayfa yükleme süresi değil) — doğası gereği yavaş bir uç nokta SQLi sayılmaz.
+        """
+        benign_res, benign_elapsed = self._timed_submit(
+            url, method, self._build_data(details, field, "lilith_baseline"), session)
+        if benign_res is None:
+            return False          # referans kurulamadı → zaman kanıtı aranmaz
+        reference = max(baseline, benign_elapsed)
+
         for payload, sleep_sec, db_label in _TIME_PAYLOADS:
             data = self._build_data(details, field, payload)
-            t0   = time.time()
-            self._submit(url, method, data, session, timeout=self.timeout)
-            elapsed = time.time() - t0
-            if elapsed < baseline + sleep_sec * _TIME_MULTIPLIER:
+            res, elapsed = self._timed_submit(url, method, data, session)
+            if res is None or elapsed < reference + sleep_sec * _TIME_MULTIPLIER:
                 continue
 
             # Tek bir yavaş istek yeterli kanıt değildir — sınırlı, tek bir doğrulama
             # tekrarı ile gecikmenin tekrarlanabilir olduğunu kontrol et (CLAUDE.md 2.5)
-            t1 = time.time()
-            self._submit(url, method, data, session, timeout=self.timeout)
-            elapsed_repeat = time.time() - t1
-            reproduced = elapsed_repeat >= baseline + sleep_sec * _TIME_MULTIPLIER
+            res_repeat, elapsed_repeat = self._timed_submit(url, method, data, session)
+            reproduced = (res_repeat is not None
+                          and elapsed_repeat >= reference + sleep_sec * _TIME_MULTIPLIER)
 
             result.findings.append(Finding(
                 severity=Severity.CRITICAL,
                 title=f"Potential Time-Based SQL Injection ({db_label})",
                 evidence=(
                     f"URL: {url} | Alan: {field} | Gecikme: {elapsed:.1f}s "
-                    f"(tekrar: {elapsed_repeat:.1f}s) | Payload: {payload}"
+                    f"(tekrar: {elapsed_repeat:.1f}s{'' if res_repeat is not None else ', yanıt yok'}) | "
+                    f"Referans: {reference:.1f}s | Payload: {payload}"
                 ),
                 confidence=Confidence.HIGH if reproduced else Confidence.LOW,
                 status=FindingStatus.CONFIRMED if reproduced else FindingStatus.MANUAL_REVIEW,
@@ -714,6 +739,18 @@ class SqlInjectionScanner(Scanner):
         forms = BeautifulSoup(response.content, "html.parser").find_all("form")
         result.findings.append(Finding(severity=Severity.INFO, title="forms_detected", evidence=str(len(forms))))
 
+        if not self.active_probes:
+            # Varsayılan sınır (R1/R2): yalnızca pasif keşif; atlanan yüzeyler NOT_ASSESSED
+            skipped, in_scope = default_skip_findings(
+                target=target, forms=forms, max_forms=self.max_forms, technique="SQL enjeksiyonu",
+                json_endpoint=self._looks_like_json_endpoint(target))
+            result.findings.extend(skipped)
+            if in_scope:
+                result.findings.append(self._time_not_executed(target, f"Kapsamdaki form: {in_scope}"))
+            return result
+
+        time_skipped = 0
+
         # URL parametrelerini test et
         self._test_url_params(target, baseline, session, result)
 
@@ -752,7 +789,22 @@ class SqlInjectionScanner(Scanner):
                 if self._test_second_order(target, action_url, method, details, field, session, result):
                     continue
 
-                # 5. Zaman bazlı (yavaş, son çare)
-                self._test_time_based(action_url, method, details, field, baseline, session, result)
+                # 5. Zaman bazlı (yavaş, son çare) — varsayılan KAPALI (R1)
+                if self.time_based_probes:
+                    self._test_time_based(action_url, method, details, field, baseline, session, result)
+                else:
+                    time_skipped += 1
 
+        if time_skipped:
+            result.findings.append(self._time_not_executed(target, f"Atlanan alan: {time_skipped}"))
         return result
+
+    @staticmethod
+    def _time_not_executed(target: str, detail: str) -> Finding:
+        return not_executed_finding(
+            "Kör (zaman bazlı) SQL enjeksiyonu testi yürütülmedi", target,
+            f"zaman bazlı yoklamalar varsayılan olarak kapalı | {detail}",
+            "Time-based blind SQL probes (SLEEP / WAITFOR / pg_sleep) make the database hold "
+            "connections — `OR SLEEP` runs once per row — so they are disabled in default scans. "
+            "Blind SQL injection was not assessed; this is not a SECURE result.",
+        )
