@@ -16,6 +16,7 @@ from ..scanners.integrity import IntegrityScanner
 from ..scanners.error_disclosure import ErrorDisclosureScanner
 from ..scanners.cmd import CmdInjectionScanner
 from ..scanners.nosql import NoSqlInjectionScanner
+from .assessment_failure import MSG_UNEXPECTED
 from .evidence_redaction import redact_sensitive_url
 from .safe_http import OUTBOUND_BLOCKED_MESSAGE, track_blocked_requests
 
@@ -82,10 +83,8 @@ def run_full_scan(target: str) -> ScanReport:
                 # Hedef URL kullanıcı girdisidir ve user:password@ içerebilir
                 logger.exception("Scanner '%s' failed unexpectedly for target %r",
                                  name, redact_sensitive_url(target))
-                results[name] = ScanResult(
-                    scanner=name, target=target,
-                    error=f"'{name}' tarayıcısı beklenmeyen bir hatayla karşılaştı.",
-                )
+                # Sabit mesaj (R3): kayıtta `Sonuç: ERROR`; scanner adı bulgunun scanner alanında
+                results[name] = ScanResult(scanner=name, target=target, error=MSG_UNEXPECTED)
 
     return ScanReport(
         target=target,

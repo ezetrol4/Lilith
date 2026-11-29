@@ -12,6 +12,7 @@ from .probe_boundary import (
 from .credential_guard import credential_form_reason, not_assessed_finding
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
+from ..services.assessment_failure import public_failure_message
 
 
 _OWASP_INJECTION = owasp_2025.A05_INJECTION
@@ -224,6 +225,17 @@ _DEFAULT_MAX_FIELDS_PER_FORM = 3
 _DEFAULT_MAX_REQUESTS        = 100
 
 BUDGET_EXHAUSTED_TITLE = "XSS istek sınırına ulaşıldı: kalan yüzey değerlendirilmedi"
+
+# V1.1 R7: XSS değerlendirme sonucu. Karar başlık eşleştirmesiyle DEĞİL, yapılandırılmış
+# alanlarla verilir: pozitif kanıt = CWE-79 + CONFIRMED/POTENTIAL/MANUAL_REVIEW. Hiçbir sonuç
+# SECURE değildir ve "uygulamada XSS yok" iddiası üretilmez.
+XSS_NO_EVIDENCE_TITLE = "Test edilen kapsamda XSS kanıtı gözlenmedi"
+XSS_INCOMPLETE_TITLE = "XSS değerlendirmesi tamamlanamadı"
+XSS_NOT_EXECUTED_TITLE = "Aktif XSS testleri yürütülmedi"
+OUTCOME_NO_EVIDENCE = "NO_EVIDENCE_IN_TESTED_SCOPE"
+_POSITIVE_STATUSES = frozenset({FindingStatus.CONFIRMED, FindingStatus.POTENTIAL, FindingStatus.MANUAL_REVIEW})
+_OUTCOME_CAVEAT = ("Absence of a finding is not proof that the application is free of XSS: only the "
+                   "listed scope was tested, without browser execution.")
 STORED_NOT_EXECUTED_TITLE = "Kalıcı (stored) XSS testi yürütülmedi"
 
 
@@ -357,6 +369,7 @@ class XssScanner(Scanner):
         self.active_probes       = active_probes
         self.stored_probes       = stored_probes
         self._requests_left      = max_requests
+        self._probe_failures     = 0
 
     def _spend(self) -> None:
         """Her aktif istekten ÖNCE çağrılır; bütçe dolunca istek gönderilmez."""
@@ -421,6 +434,7 @@ class XssScanner(Scanner):
         probe_res = self._submit(session, url, method,
                                  self._build_data(form, field_name, probe))
         if not probe_res:
+            self._probe_failures += 1          # R7: alan değerlendirilemedi (kapsam eksik)
             return
 
         context = _detect_context(probe, probe_res.text)
@@ -479,6 +493,7 @@ class XssScanner(Scanner):
             try:
                 probe_res = session.get(probe_url, timeout=self.timeout)
             except requests.RequestException:
+                self._probe_failures += 1      # R7
                 continue
 
             context = _detect_context(probe, probe_res.text)
@@ -528,6 +543,7 @@ class XssScanner(Scanner):
                 probe_res = session.get(url, timeout=self.timeout,
                                         headers={header_name: probe})
             except requests.RequestException:
+                self._probe_failures += 1      # R7
                 continue
             if probe not in probe_res.text:
                 continue
@@ -728,7 +744,7 @@ class XssScanner(Scanner):
         try:
             response = session.get(target, timeout=self.timeout)
         except requests.RequestException as e:
-            result.error = str(e)
+            result.error = public_failure_message(e)   # R3: istisna metni dışarı çıkmaz
             return result
 
         soup  = BeautifulSoup(response.content, "html.parser")
@@ -757,10 +773,24 @@ class XssScanner(Scanner):
             result.findings.extend(skipped)
             if in_scope:
                 result.findings.append(self._stored_not_executed(target, f"Kapsamdaki form: {in_scope}"))
+            result.findings.append(not_executed_finding(
+                XSS_NOT_EXECUTED_TITLE, target,
+                "aktif XSS yoklamaları varsayılan taramada kapalı; yalnızca pasif DOM analizi yapıldı",
+                "Reflected and stored XSS were not tested (active probes are disabled in default scans). "
+                + _OUTCOME_CAVEAT + " This is not a SECURE result.",
+            ))
             return result
 
-        self._requests_left = self.max_requests
-        stored_skipped = 0
+        self._requests_left  = self.max_requests
+        self._probe_failures = 0
+        stored_skipped  = 0
+        budget_hit      = False
+        tested_forms    = 0
+        tested_fields   = 0
+        fields_over     = 0
+        credential_skip = 0
+        tested_params   = len([k for k in parse_qs(urlparse(target).query, keep_blank_values=True)
+                               if not _is_csrf(k)])
         try:
             self._test_headers(target, session, result)
             self._test_url_params(target, session, result)
@@ -771,9 +801,14 @@ class XssScanner(Scanner):
                 # Kimlik bilgisi işleyen formlara (reflected + stored) payload gönderilmez (P0-4.1)
                 reason = credential_form_reason(form, action_url)
                 if reason:
+                    credential_skip += 1
                     result.findings.append(not_assessed_finding(action_url, reason))
                     continue
-                for field_name, _ in self._injectable_fields(form)[:self.max_fields_per_form]:
+                fields = self._injectable_fields(form)
+                tested_forms += 1
+                fields_over  += max(0, len(fields) - self.max_fields_per_form)
+                for field_name, _ in fields[:self.max_fields_per_form]:
+                    tested_fields += 1
                     self._test_field(action_url, method, form, field_name, session, result)
                     if self.stored_probes:
                         self._test_stored_field(action_url, method, form, field_name,
@@ -781,6 +816,7 @@ class XssScanner(Scanner):
                     else:
                         stored_skipped += 1
         except _RequestBudgetExhausted:
+            budget_hit = True
             result.findings.append(Finding(
                 severity=Severity.INFO,
                 title=BUDGET_EXHAUSTED_TITLE,
@@ -796,12 +832,45 @@ class XssScanner(Scanner):
         if stored_skipped:
             result.findings.append(self._stored_not_executed(target, f"Atlanan alan: {stored_skipped}"))
 
-        if not any(f.title.startswith("XSS") or f.title.startswith("DOM")
-                   for f in result.findings):
-            result.findings.append(Finding(
-                severity=Severity.INFO,
-                title="XSS zafiyeti bulunamadı",
-            ))
+        # R7: yapılandırılmış sonuç — pozitif kanıt varsa olumsuz/kapsam bulgusu üretilmez
+        if not any(f.cwe == _CWE_XSS and f.status in _POSITIVE_STATUSES for f in result.findings):
+            incomplete = []
+            if budget_hit:
+                incomplete.append("istek sınırı doldu")
+            if len(forms) > self.max_forms:
+                incomplete.append(f"form sınırı aşıldı ({len(forms) - self.max_forms} form test edilmedi)")
+            if fields_over:
+                incomplete.append(f"alan sınırı aşıldı ({fields_over} alan test edilmedi)")
+            if credential_skip:
+                incomplete.append(f"kimlik bilgisi formu değerlendirilmedi ({credential_skip})")
+            if self._probe_failures:
+                incomplete.append(f"yanıt alınamayan yoklama ({self._probe_failures})")
+            scope = (f"Test edilen: form {tested_forms}, alan {tested_fields}, URL parametresi "
+                     f"{tested_params}, başlık {len(_REFLECTIVE_HEADERS)} | Stored: "
+                     f"{'yürütüldü' if self.stored_probes else 'yürütülmedi'}")
+            if incomplete:
+                result.findings.append(Finding(
+                    severity=Severity.INFO,
+                    title=XSS_INCOMPLETE_TITLE,
+                    evidence=f"Sonuç: INCOMPLETE — {'; '.join(incomplete)} | {scope}",
+                    confidence=Confidence.HIGH,
+                    status=FindingStatus.INFORMATIONAL,
+                    description="No XSS evidence was observed in the part that was tested, but the "
+                                "assessment did not cover the whole surface. " + _OUTCOME_CAVEAT
+                                + " This is not a SECURE result.",
+                    affected_url=target,
+                ))
+            else:
+                result.findings.append(Finding(
+                    severity=Severity.INFO,
+                    title=XSS_NO_EVIDENCE_TITLE,
+                    evidence=f"Sonuç: {OUTCOME_NO_EVIDENCE} — {scope}",
+                    confidence=Confidence.MEDIUM,
+                    status=FindingStatus.INFORMATIONAL,
+                    description="No XSS evidence was observed within the tested scope. " + _OUTCOME_CAVEAT
+                                + " This is not a SECURE result.",
+                    affected_url=target,
+                ))
 
         return result
 

@@ -7,6 +7,7 @@ from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingSta
 from . import owasp as owasp_2025
 from ..services.safe_http import OUTBOUND_BLOCKED_MESSAGE
 from ..services.safe_socket import OutboundConnectionBlocked, connect_validated
+from ..services.assessment_failure import public_failure_message
 
 
 # Kimlik doğrulamasız servis: CWE-306 → A07; şifresiz protokol: A04 ("Do not use unencrypted
@@ -121,7 +122,7 @@ class PortScanner(Scanner):
         try:
             socket.gethostbyname(host)
         except socket.gaierror as e:
-            result.error = f"Host cozumlenemedi: {e}"
+            result.error = public_failure_message(e)   # R3: resolver metni dışarı çıkmaz
             return result
 
         try:

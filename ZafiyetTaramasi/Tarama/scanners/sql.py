@@ -11,6 +11,7 @@ from .credential_guard import credential_endpoint_reason, credential_form_reason
 from .probe_boundary import default_skip_findings, not_executed_finding, require_flags
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
+from ..services.assessment_failure import public_failure_message
 
 
 _OWASP_INJECTION = owasp_2025.A05_INJECTION
@@ -733,7 +734,7 @@ class SqlInjectionScanner(Scanner):
             response = session.get(target, timeout=self.timeout)
             baseline = time.time() - t0
         except requests.RequestException as e:
-            result.error = str(e)
+            result.error = public_failure_message(e)   # R3: istisna metni dışarı çıkmaz
             return result
 
         forms = BeautifulSoup(response.content, "html.parser").find_all("form")

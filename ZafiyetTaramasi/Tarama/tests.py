@@ -1227,7 +1227,10 @@ class XssScannerTest(TestCase):
         return side_effect
 
     @patch('Tarama.scanners.xss.requests.Session')
-    def test_no_forms_returns_not_found(self, MockSession):
+    def test_no_forms_reports_no_evidence_in_tested_scope(self, MockSession):
+        """R7 DÜZELTMESİ: eskiden "XSS zafiyeti bulunamadı" bekleniyordu — kapsamsız bir
+        olumsuz iddia. Artık yalnızca test edilen kapsamda kanıt gözlenmediği, INFORMATIONAL
+        (SECURE değil) olarak ve kapsamla birlikte raporlanır."""
         html = '<html><body>No forms.</body></html>'
         instance = MockSession.return_value
         instance.get.return_value.text = html
@@ -1237,7 +1240,11 @@ class XssScannerTest(TestCase):
 
         self.assertIsNone(result.error)
         titles = [f.title for f in result.findings]
-        self.assertIn('XSS zafiyeti bulunamadı', titles)
+        self.assertNotIn('XSS zafiyeti bulunamadı', titles)
+        outcome = next(f for f in result.findings if f.title == XSS_NO_EVIDENCE_TITLE)
+        self.assertEqual(outcome.status, FindingStatus.INFORMATIONAL)
+        self.assertTrue(outcome.evidence.startswith('Sonuç: NO_EVIDENCE_IN_TESTED_SCOPE'))
+        self.assertIn('form 0, alan 0', outcome.evidence)
 
     @patch('Tarama.scanners.xss.requests.Session')
     def test_reflected_payload_flagged(self, MockSession):
@@ -4096,12 +4103,16 @@ class OutboundBlockReportingTest(_SafeHttpTestBase):
         blocked = job.findings.get(scanner='headers')
         self.assertEqual(blocked.severity, 'INFO')
         self.assertEqual(blocked.status, 'INFORMATIONAL')
-        # İlgisiz tarama hataları mevcut davranışını korur
-        self.assertEqual(job.findings.get(scanner='cms').severity, 'MEDIUM')
+        # R3 DÜZELTMESİ: bu test önceden ilgisiz tarama hatasının MEDIUM kaldığını doğruluyordu
+        # (`severity == 'MEDIUM'`). Bu, CLAUDE.md §5 ile çelişen kusurun kendisiydi (audit R3):
+        # "Ana sayfa alınamadı" hedefe ait bir zafiyet değil, tamamlanamayan değerlendirmedir.
+        cms = job.findings.get(scanner='cms')
+        self.assertEqual((cms.severity, cms.status), ('INFO', 'INFORMATIONAL'))
+        self.assertEqual(cms.evidence, 'Sonuç: INCOMPLETE — Ana sayfa alınamadı')
 
         summary = summarize_findings(list(job.findings.all()))
-        self.assertEqual(summary['severity']['info'], 0)
-        self.assertEqual(summary['informational'], 1)
+        self.assertEqual(summary['severity'], {'critical': 0, 'high': 0, 'medium': 0, 'low': 0, 'info': 0})
+        self.assertEqual(summary['informational'], 2)
 
 
 # ---------------------------------------------------------------------------
@@ -8297,3 +8308,363 @@ class ActiveProbeEntryPointTest(TestCase):
         for path in (package / 'scanners').glob('*.py'):
             self.assertNotRegex(path.read_text(encoding='utf-8'), r'os\.environ|getenv|django\.conf',
                                 path.name)
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R3: değerlendirme hatası zafiyet değildir (INFO / INFORMATIONAL, Sonuç: INCOMPLETE|ERROR,
+# sabit mesaj); R7: XSS sonucu yapılandırılmış alanlarla (CWE-79 + durum), çelişkisiz.
+# ---------------------------------------------------------------------------
+
+from urllib3.exceptions import NameResolutionError
+
+from .services.assessment_failure import (
+    MSG_CONNECTION, MSG_GENERIC, MSG_RESOLUTION, MSG_TIMEOUT, MSG_TLS_HANDSHAKE, MSG_TLS_VERIFY,
+    MSG_UNEXPECTED, PUBLIC_FAILURE_MESSAGES, SCAN_ERROR_TITLE, public_failure_message,
+)
+from .scanners.xss import XSS_INCOMPLETE_TITLE, XSS_NO_EVIDENCE_TITLE, XSS_NOT_EXECUTED_TITLE
+from .models import LEGACY_XSS_NOT_FOUND_TITLE, LEGACY_XSS_TITLE
+
+_ERR_SECRET = 'FakeErrSecret_R3'
+_ZERO_SEVERITY = {'critical': 0, 'high': 0, 'medium': 0, 'low': 0, 'info': 0}
+
+
+def _cert_verify_error() -> requests.exceptions.SSLError:
+    """requests'in sertifika doğrulama hatası zinciri (gizli ayrıntı içerir)."""
+    cause = ssl.SSLCertVerificationError(1, f'certificate verify failed: {_ERR_SECRET} CN=internal')
+    exc = requests.exceptions.SSLError(f'HTTPSConnectionPool(host=10.9.8.7): {_ERR_SECRET}')
+    exc.__cause__ = cause
+    return exc
+
+
+def _report_with(**results):
+    from .services.orchestrator import ScanReport
+    names = ('headers', 'ports', 'sql', 'xss', 'ssl', 'dns', 'cms', 'access_control', 'auth',
+             'integrity', 'error_disclosure', 'cmd', 'nosql')
+    return ScanReport(target='https://example.com', **{
+        n: results.get(n, ScanResult(scanner=n, target='https://example.com')) for n in names})
+
+
+class AssessmentFailureSemanticsTest(TestCase):
+
+    def test_exceptions_map_to_fixed_public_messages(self):
+        name_error = requests.exceptions.ConnectionError(f'host {_ERR_SECRET}')
+        name_error.__context__ = NameResolutionError(f'{_ERR_SECRET}.internal', None, OSError('no'))
+        cases = [
+            (OutboundRequestBlocked(f'10.0.0.1 {_ERR_SECRET}'), OUTBOUND_BLOCKED_MESSAGE),
+            (_cert_verify_error(), MSG_TLS_VERIFY),
+            (ssl.SSLCertVerificationError(1, _ERR_SECRET), MSG_TLS_VERIFY),
+            (requests.exceptions.SSLError(f'handshake {_ERR_SECRET}'), MSG_TLS_HANDSHAKE),
+            (ssl.SSLError(1, f'alert {_ERR_SECRET}'), MSG_TLS_HANDSHAKE),
+            (requests.exceptions.ConnectTimeout(_ERR_SECRET), MSG_TIMEOUT),
+            (requests.exceptions.ReadTimeout(_ERR_SECRET), MSG_TIMEOUT),
+            (socket.timeout(_ERR_SECRET), MSG_TIMEOUT),
+            (socket.gaierror(socket.EAI_NONAME, _ERR_SECRET), MSG_RESOLUTION),
+            (name_error, MSG_RESOLUTION),
+            (requests.exceptions.ConnectionError(f'https://u:{_ERR_SECRET}@x/'), MSG_CONNECTION),
+            (ConnectionRefusedError(_ERR_SECRET), MSG_CONNECTION),
+            (KeyError(_ERR_SECRET), MSG_GENERIC),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=type(exc).__name__):
+                message = public_failure_message(exc)
+                self.assertEqual(message, expected)
+                self.assertIn(message, PUBLIC_FAILURE_MESSAGES)
+                self.assertNotIn(_ERR_SECRET, message)
+
+    def test_scanner_errors_persist_as_informational_and_never_count_as_vulnerabilities(self):
+        from .services.scan_runner import _save_report
+        job = ScanJob.objects.create(target='https://example.com', status='RUNNING')
+        real = Finding(severity=Severity.HIGH, title='Gerçek bulgu', evidence='e',
+                       confidence=Confidence.HIGH, status=FindingStatus.CONFIRMED)
+        _save_report(job, _report_with(
+            ssl=ScanResult(scanner='ssl', target='https://example.com', error=MSG_TLS_VERIFY),
+            headers=ScanResult(scanner='headers', target='https://example.com', error=MSG_TIMEOUT),
+            ports=ScanResult(scanner='ports', target='https://example.com', error=MSG_UNEXPECTED),
+            # kısmi sonuç + hata: bulgu korunur
+            cms=ScanResult(scanner='cms', target='https://example.com', findings=[real],
+                           error=f'Connection failed: https://u:{_ERR_SECRET}@10.1.2.3/?token=Tok_R3'),
+        ))
+        errors = {f.scanner: f for f in job.findings.filter(title=SCAN_ERROR_TITLE)}
+        self.assertEqual(set(errors), {'ssl', 'headers', 'ports', 'cms'})
+        for row in errors.values():
+            self.assertEqual((row.severity, row.status), ('INFO', 'INFORMATIONAL'))
+            self.assertRegex(row.evidence, r'^Sonuç: (INCOMPLETE|ERROR) — ')
+            self.assertTrue(row.description)
+        self.assertEqual(errors['ssl'].evidence, f'Sonuç: INCOMPLETE — {MSG_TLS_VERIFY}')
+        self.assertEqual(errors['ports'].evidence, f'Sonuç: ERROR — {MSG_UNEXPECTED}')
+        self.assertEqual(errors['cms'].evidence, f'Sonuç: INCOMPLETE — {MSG_GENERIC}')   # beyaz liste dışı
+        self.assertTrue(job.findings.filter(scanner='cms', title='Gerçek bulgu').exists())
+
+        summary = summarize_findings(list(job.findings.all()))
+        self.assertEqual(summary['severity'], {**_ZERO_SEVERITY, 'high': 1})
+        self.assertEqual(summary['informational'], 4)
+
+        res = Client().get(f'/api/scan/{job.id}/')
+        body = res.content.decode()
+        for secret in (_ERR_SECRET, '10.1.2.3', 'Tok_R3', 'Connection failed', 'Traceback'):
+            self.assertNotIn(secret, body)
+        self.assertEqual(res.json()['summary']['severity']['medium'], 0)
+
+    def test_isolated_unexpected_failure_keeps_other_scanners(self):
+        from .services.orchestrator import run_full_scan
+        from .services.scan_runner import _save_report
+
+        def boom(target):
+            raise RuntimeError(f'db://admin:{_ERR_SECRET}@internal/')
+        OrchestratorTest._patch_all_scanners(self, {'ssl': boom})
+        with self.assertLogs('Tarama.services.orchestrator', 'ERROR'):
+            report = run_full_scan('https://example.com')
+        self.assertEqual(report.ssl.error, MSG_UNEXPECTED)
+        for name in ('headers', 'ports', 'sql', 'xss', 'dns', 'cms', 'cmd', 'nosql'):
+            self.assertIsNone(getattr(report, name).error, name)
+        job = ScanJob.objects.create(target='https://example.com', status='RUNNING')
+        _save_report(job, report)
+        row = job.findings.get(scanner='ssl')
+        self.assertEqual((row.severity, row.status, row.evidence),
+                         ('INFO', 'INFORMATIONAL', f'Sonuç: ERROR — {MSG_UNEXPECTED}'))
+        self.assertNotIn(_ERR_SECRET, row.evidence)
+
+    def test_tls_verification_failure_is_incomplete_and_never_retried_unverified(self):
+        session = MagicMock()
+        session.get.side_effect = _cert_verify_error()
+        with patch('Tarama.scanners.headers.safe_session', return_value=session):
+            result = HeaderScanner().scan('https://example.com')
+        self.assertEqual(result.error, MSG_TLS_VERIFY)
+        self.assertEqual(session.get.call_count, 1)                       # yeniden deneme yok
+        for call in session.get.call_args_list:
+            self.assertNotIn('verify', call.kwargs)                       # verify=False hiç yok
+
+        with patch('Tarama.scanners.sql.safe_session', return_value=session):
+            self.assertEqual(SqlInjectionScanner().scan('https://example.com').error, MSG_TLS_VERIFY)
+
+    def test_tls_scanner_handshake_and_verification_failures_are_sanitized(self):
+        for exc, expected in ((ssl.SSLError(1, f'sslv3 alert {_ERR_SECRET}'), MSG_TLS_HANDSHAKE),
+                              (ssl.SSLCertVerificationError(1, _ERR_SECRET), MSG_TLS_VERIFY),
+                              (ConnectionRefusedError(_ERR_SECRET), MSG_CONNECTION),
+                              (socket.timeout(_ERR_SECRET), MSG_TIMEOUT)):
+            with self.subTest(exc=type(exc).__name__), \
+                    patch('Tarama.scanners.ssl_tls.connect_validated', side_effect=exc):
+                result = SslScanner().scan('https://example.com')
+                self.assertEqual(result.error, expected)
+                self.assertEqual(result.findings, [])
+
+    def test_legacy_rows_are_normalized_on_read_without_db_write(self):
+        job = ScanJob.objects.create(target='https://example.com', status='DONE')
+        ScanFinding.objects.create(job=job, scanner='nosql', severity='MEDIUM', title=SCAN_ERROR_TITLE,
+                                   evidence=f'HTTPSConnectionPool(host=10.4.4.4) {_ERR_SECRET}')
+        ScanFinding.objects.create(job=job, scanner='xss', severity='INFO', title=LEGACY_XSS_NOT_FOUND_TITLE)
+        ScanFinding.objects.create(job=job, scanner='xss', severity='HIGH', title='Potential Reflected XSS',
+                                   status='POTENTIAL', cwe='CWE-79')
+        data = Client().get(f'/api/scan/{job.id}/').json()
+        self.assertEqual(data['summary']['severity'], {**_ZERO_SEVERITY, 'high': 1})
+        self.assertEqual(data['summary']['unclassified'], 0)
+        by_title = {f['title']: f for f in data['findings']}
+        self.assertEqual((by_title[SCAN_ERROR_TITLE]['severity'], by_title[SCAN_ERROR_TITLE]['status']),
+                         ('INFO', 'INFORMATIONAL'))
+        self.assertNotIn(_ERR_SECRET, json.dumps(data))
+        self.assertNotIn('10.4.4.4', json.dumps(data))
+        self.assertNotIn(LEGACY_XSS_NOT_FOUND_TITLE, by_title)
+        self.assertEqual(by_title[LEGACY_XSS_TITLE]['status'], 'INFORMATIONAL')
+        # DB değişmedi (okuma anında normalize; migrasyon/yazma yok)
+        self.assertEqual(sorted(ScanFinding.objects.filter(job=job).values_list('severity', flat=True)),
+                         ['HIGH', 'INFO', 'MEDIUM'])
+
+    @patch('Tarama.views.HeaderScanner')
+    def test_legacy_sync_endpoint_returns_only_fixed_error(self, MockHeaders):
+        MockHeaders.return_value.scan.return_value = ScanResult(
+            scanner='headers', target='https://example.com',
+            error=f'Bağlantı hatası: https://u:{_ERR_SECRET}@10.2.2.2/')
+        with _public_dns():
+            res = Client().post('/Ana/check_headers', {'url_param': 'https://example.com'})
+        self.assertEqual(res.json()['error'], MSG_GENERIC)
+        self.assertNotIn(_ERR_SECRET, res.content.decode())
+
+
+class _AnyRoute(dict):
+    """_FakeTransport rotası: tanımsız her URL 200 + yansıtmayan sayfa döner."""
+
+    def get(self, key, default=None):
+        return dict.get(self, key) or (200, _HTML, '<html><body>ok</body></html>')
+
+
+class XssOutcomeSemanticsTest(_SafeHttpTestBase):
+    _ONE_FORM = '<html><body><form action="/s" method="get"><input name="q"></form></body></html>'
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP]})
+
+    def _outcomes(self, result):
+        return [f for f in result.findings
+                if f.title in (XSS_NO_EVIDENCE_TITLE, XSS_INCOMPLETE_TITLE, XSS_NOT_EXECUTED_TITLE)]
+
+    def _assert_never_secure_or_negative(self, result):
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+        self.assertNotIn('XSS zafiyeti bulunamadı', [f.title for f in result.findings])
+
+    def test_no_evidence_within_tested_scope(self):
+        self._transport(_AnyRoute({_LAB + '/': (200, _HTML, self._ONE_FORM)}))
+        result = XssScanner(active_probes=True).scan(_LAB + '/')
+        [outcome] = self._outcomes(result)
+        self.assertEqual(outcome.title, XSS_NO_EVIDENCE_TITLE)
+        self.assertEqual((outcome.severity, outcome.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+        self.assertIn('Sonuç: NO_EVIDENCE_IN_TESTED_SCOPE', outcome.evidence)
+        self.assertIn('form 1, alan 1', outcome.evidence)
+        self.assertIn('Stored: yürütülmedi', outcome.evidence)
+        self.assertIn('not proof', outcome.description)
+        self._assert_never_secure_or_negative(result)
+
+    @patch('Tarama.scanners.xss.requests.Session')
+    def test_positive_evidence_has_no_negative_or_scope_outcome(self, MockSession):
+        instance = MockSession.return_value
+        page = XssScannerTest._FORM_HTML
+        instance.get.return_value = MagicMock(text=page, content=page.encode())
+        instance.post.side_effect = XssScannerTest._echo_post(None, 'q')
+        result = XssScanner(active_probes=True).scan('https://example.com')
+        self.assertTrue([f for f in result.findings if f.title == 'Potential Reflected XSS'])
+        self.assertEqual(self._outcomes(result), [])
+        self._assert_never_secure_or_negative(result)
+
+    def test_decision_uses_structured_fields_not_titles(self):
+        self._transport(_AnyRoute({_LAB + '/': (200, _HTML, self._ONE_FORM)}))
+        positive = Finding(severity=Severity.HIGH, title='Herhangi bir başlık', cwe='CWE-79',
+                           status=FindingStatus.MANUAL_REVIEW)
+        with patch.object(XssScanner, '_test_headers',
+                          side_effect=lambda url, s, result: result.findings.append(positive)):
+            result = XssScanner(active_probes=True).scan(_LAB + '/')
+        self.assertEqual(self._outcomes(result), [])                       # başlık "XSS" ile başlamasa da pozitif
+        # "XSS" ile başlayan ama INFORMATIONAL olan bir not pozitif kanıt SAYILMAZ
+        note = Finding(severity=Severity.INFO, title='XSS notu', cwe='CWE-79', status=FindingStatus.INFORMATIONAL)
+        with patch.object(XssScanner, '_test_headers',
+                          side_effect=lambda url, s, result: result.findings.append(note)):
+            result = XssScanner(active_probes=True).scan(_LAB + '/')
+        self.assertEqual([f.title for f in self._outcomes(result)], [XSS_NO_EVIDENCE_TITLE])
+
+    def test_incomplete_assessment_is_reported_with_reasons(self):
+        many = ''.join(f'<form action="/f{i}" method="get">' + ''.join(f'<input name="x{j}">' for j in range(5))
+                       + '</form>' for i in range(5))
+        login = '<form action="/login" method="post"><input name="u"><input type="password" name="p"></form>'
+        cases = (
+            ({'max_requests': 2}, self._ONE_FORM, 'istek sınırı doldu'),
+            ({}, f'<html><body>{many}</body></html>', 'form sınırı aşıldı'),
+            ({}, f'<html><body>{many}</body></html>', 'alan sınırı aşıldı'),
+            ({}, f'<html><body>{login}</body></html>', 'kimlik bilgisi formu değerlendirilmedi'),
+        )
+        for kwargs, page, reason in cases:
+            with self.subTest(reason=reason):
+                self._transport(_AnyRoute({_LAB + '/': (200, _HTML, page)}))
+                result = XssScanner(active_probes=True, **kwargs).scan(_LAB + '/')
+                [outcome] = self._outcomes(result)
+                self.assertEqual(outcome.title, XSS_INCOMPLETE_TITLE)
+                self.assertEqual(outcome.status, FindingStatus.INFORMATIONAL)
+                self.assertIn('Sonuç: INCOMPLETE', outcome.evidence)
+                self.assertIn(reason, outcome.evidence)
+                self._assert_never_secure_or_negative(result)
+
+    def test_failed_probes_make_the_assessment_incomplete(self):
+        self._transport({_LAB + '/': (200, _HTML, self._ONE_FORM)})      # diğer her URL 404 → yanıt yok sayılır
+        result = XssScanner(active_probes=True).scan(_LAB + '/')
+        [outcome] = self._outcomes(result)
+        self.assertEqual(outcome.title, XSS_INCOMPLETE_TITLE)
+        self.assertIn('yanıt alınamayan yoklama', outcome.evidence)
+
+    def test_default_scan_reports_active_tests_not_executed(self):
+        for page in (self._ONE_FORM, '<html><body><script>document.write(location.hash)</script></body></html>'):
+            with self.subTest(page=page[:30]):
+                transport = self._transport({_LAB + '/': (200, _HTML, page)})
+                result = XssScanner().scan(_LAB + '/')
+                self.assertEqual(transport.requested, [('GET', _LAB + '/')])  # R1/R2 sınırı korunur
+                [outcome] = self._outcomes(result)
+                self.assertEqual(outcome.title, XSS_NOT_EXECUTED_TITLE)
+                self.assertIn('Sonuç: NOT_EXECUTED', outcome.evidence)
+                self.assertEqual(outcome.status, FindingStatus.INFORMATIONAL)
+                self._assert_never_secure_or_negative(result)
+
+
+# ---------------------------------------------------------------------------
+# R3/R7 tutarlılık: eski kayıt normalizasyonu yalnızca raporlama görünümünde
+# (ScanFinding.reported()); model alanları ve DB hiçbir okuma/erteleme/refresh/save
+# yolunda değişmez; ORM özeti, API ve dashboard sayıları aynı değerleri kullanır.
+# ---------------------------------------------------------------------------
+
+from django.db import connection
+from .models import SEVERITY_RANK
+from django.test.utils import CaptureQueriesContext
+
+_LEGACY_RAW_EVIDENCE = 'HTTPSConnectionPool(host=10.6.6.6) FakeLegacySecret_C1'
+
+
+class HistoricalFindingConsistencyTest(TestCase):
+
+    def setUp(self):
+        self.job = ScanJob.objects.create(target='https://example.com', status='DONE')
+        mk = lambda **kw: ScanFinding.objects.create(job=self.job, **kw)
+        self.legacy_error = mk(scanner='nosql', severity='MEDIUM', title=SCAN_ERROR_TITLE,
+                               evidence=_LEGACY_RAW_EVIDENCE)
+        self.legacy_xss = mk(scanner='xss', severity='INFO', title=LEGACY_XSS_NOT_FOUND_TITLE)
+        mk(scanner='xss', severity='HIGH', title='Potential Reflected XSS', status='POTENTIAL', cwe='CWE-79')
+        mk(scanner='headers', severity='MEDIUM', title='CSP eksik', status='CONFIRMED')
+        mk(scanner='ssl', severity='INFO', title=SCAN_ERROR_TITLE, status='INFORMATIONAL',
+           evidence=f'Sonuç: INCOMPLETE — {MSG_TLS_VERIFY}')
+        self.stored = sorted(ScanFinding.objects.values_list('id', 'severity', 'title', 'status', 'evidence'))
+
+    def _assert_db_unchanged(self):
+        self.assertEqual(sorted(ScanFinding.objects.values_list('id', 'severity', 'title', 'status', 'evidence')),
+                         self.stored)
+
+    def test_reading_never_writes_to_the_database(self):
+        with CaptureQueriesContext(connection) as queries:
+            Client().get(f'/api/scan/{self.job.id}/')
+            Client().get('/api/scan/history/')
+            rows = list(self.job.findings.all())
+            summarize_findings(rows)
+            [(r.to_dict(), r.severity_rank, str(r)) for r in rows]
+        writes = [q['sql'] for q in queries.captured_queries
+                  if q['sql'].lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE'))]
+        self.assertEqual(writes, [])
+        self._assert_db_unchanged()
+
+    def test_loaded_objects_keep_stored_values_and_save_preserves_them(self):
+        obj = ScanFinding.objects.get(pk=self.legacy_error.pk)
+        self.assertEqual((obj.severity, obj.status, obj.evidence), ('MEDIUM', '', _LEGACY_RAW_EVIDENCE))
+        self.assertEqual(obj.reported().severity, 'INFO')                 # yalnızca görünüm
+        obj.save()                                                        # tam kaydetme
+        xss = ScanFinding.objects.get(pk=self.legacy_xss.pk)
+        xss.to_dict()
+        xss.save(update_fields=['title', 'severity', 'status', 'evidence'])
+        self._assert_db_unchanged()                                       # orijinal kanıt kaybolmadı
+
+    def test_deferred_fields_and_refresh_from_db_are_consistent(self):
+        expected = ScanFinding.objects.get(pk=self.legacy_error.pk).reported()
+        for qs in (ScanFinding.objects.only('id', 'severity'), ScanFinding.objects.defer('title'),
+                   ScanFinding.objects.defer('status', 'evidence'), ScanFinding.objects.only('title')):
+            with self.subTest(deferred=sorted(qs.get(pk=self.legacy_error.pk).get_deferred_fields())):
+                obj = qs.get(pk=self.legacy_error.pk)
+                self.assertEqual(obj.reported(), expected)
+                self.assertEqual(obj.severity_rank, SEVERITY_RANK['INFO'])
+                self.assertEqual(obj.severity, 'MEDIUM')                  # ham alan ertelemede de ham
+        obj = ScanFinding.objects.get(pk=self.legacy_error.pk)
+        obj.refresh_from_db(fields=['severity'])
+        self.assertEqual(obj.reported(), expected)
+        obj.refresh_from_db()
+        self.assertEqual(obj.reported(), expected)
+        self.assertEqual(ScanFinding.objects.get(pk=self.legacy_xss.pk).reported().title, LEGACY_XSS_TITLE)
+        self._assert_db_unchanged()
+
+    def test_orm_summary_api_and_dashboard_counts_agree(self):
+        data = Client().get(f'/api/scan/{self.job.id}/').json()
+        orm_summary = summarize_findings(list(self.job.findings.all()))
+        self.assertEqual(orm_summary, data['summary'])
+        self.assertEqual(data['summary']['severity'], {**_ZERO_SEVERITY, 'high': 1, 'medium': 1})
+        # Dashboard metrikleri summary'den okunur; aynı değerler bulgu listesinden de türetilir
+        listed = {k: 0 for k in _ZERO_SEVERITY}
+        for f in data['findings']:
+            if f['status'] not in ('SECURE', 'INFORMATIONAL'):
+                listed[f['severity'].lower()] += 1
+        self.assertEqual(listed, data['summary']['severity'])
+        # Risk sırası raporlanan severity ile: eski MEDIUM hata, gerçek MEDIUM bulgunun önüne geçmez
+        self.assertEqual([f['severity'] for f in data['findings']], ['HIGH', 'MEDIUM', 'INFO', 'INFO', 'INFO'])
+        history = Client().get('/api/scan/history/').json()['scans']
+        self.assertEqual([s['job_id'] for s in history], [self.job.id])
+        # DB düzeyi sorgu saklanan (ham) değeri görür — tasarım gereği; raporlama görünümü yetkili
+        self.assertEqual(self.job.findings.filter(severity='MEDIUM').count(), 2)
