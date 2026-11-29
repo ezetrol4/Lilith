@@ -6,6 +6,7 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
+from .response_semantics import ProbeBlocked, blocked_finding, raise_if_blocked
 from .probe_boundary import (
     default_skip_findings, not_executed_finding, require_flags, require_positive_int,
 )
@@ -225,6 +226,7 @@ _DEFAULT_MAX_FIELDS_PER_FORM = 3
 _DEFAULT_MAX_REQUESTS        = 100
 
 BUDGET_EXHAUSTED_TITLE = "XSS istek sınırına ulaşıldı: kalan yüzey değerlendirilmedi"
+BLOCKED_TITLE = "XSS testi durduruldu: engelleme yanıtı"
 
 # V1.1 R7: XSS değerlendirme sonucu. Karar başlık eşleştirmesiyle DEĞİL, yapılandırılmış
 # alanlarla verilir: pozitif kanıt = CWE-79 + CONFIRMED/POTENTIAL/MANUAL_REVIEW. Hiçbir sonuç
@@ -419,10 +421,12 @@ class XssScanner(Scanner):
         self._spend()
         try:
             if method == "post":
-                return session.post(url, data=data, timeout=self.timeout)
-            return session.get(url, params=data, timeout=self.timeout)
+                res = session.post(url, data=data, timeout=self.timeout)
+            else:
+                res = session.get(url, params=data, timeout=self.timeout)
         except requests.RequestException:
-            return None
+            return None                                   # yanıt yok — kanıt değil
+        return raise_if_blocked(res)                      # R9: WAF/rate-limit → tüm XSS yoklamaları durur
 
     # --- Form alanı testi (context-aware) ---
 
@@ -433,9 +437,10 @@ class XssScanner(Scanner):
         probe    = _generate_probe()
         probe_res = self._submit(session, url, method,
                                  self._build_data(form, field_name, probe))
-        if not probe_res:
-            self._probe_failures += 1          # R7: alan değerlendirilemedi (kapsam eksik)
+        if probe_res is None:
+            self._probe_failures += 1          # R7/R9: yalnızca YANITSIZ yoklama kapsamı eksiltir
             return
+        # R9: 4xx/5xx gövdeleri de tarayıcıda işlenir — yansıma her gerçek yanıtta incelenir
 
         context = _detect_context(probe, probe_res.text)
         if context == "not_reflected":
@@ -446,7 +451,7 @@ class XssScanner(Scanner):
         for payload in payloads:
             res = self._submit(session, url, method,
                                self._build_data(form, field_name, payload))
-            if res and payload in res.text:
+            if res is not None and payload in res.text:
                 snippet = _extract_snippet(res.text, payload)
                 result.findings.append(Finding(
                     severity=Severity.HIGH,
@@ -491,7 +496,7 @@ class XssScanner(Scanner):
             probe_url   = urlunparse(parsed._replace(query=urlencode(probe_params)))
             self._spend()
             try:
-                probe_res = session.get(probe_url, timeout=self.timeout)
+                probe_res = raise_if_blocked(session.get(probe_url, timeout=self.timeout))
             except requests.RequestException:
                 self._probe_failures += 1      # R7
                 continue
@@ -506,7 +511,7 @@ class XssScanner(Scanner):
                 test_url = urlunparse(parsed._replace(query=urlencode(inj)))
                 self._spend()
                 try:
-                    res = session.get(test_url, timeout=self.timeout)
+                    res = raise_if_blocked(session.get(test_url, timeout=self.timeout))
                     if payload in res.text:
                         snippet = _extract_snippet(res.text, payload)
                         result.findings.append(Finding(
@@ -540,8 +545,8 @@ class XssScanner(Scanner):
             probe = _generate_probe()
             self._spend()
             try:
-                probe_res = session.get(url, timeout=self.timeout,
-                                        headers={header_name: probe})
+                probe_res = raise_if_blocked(session.get(url, timeout=self.timeout,
+                                                         headers={header_name: probe}))
             except requests.RequestException:
                 self._probe_failures += 1      # R7
                 continue
@@ -553,8 +558,8 @@ class XssScanner(Scanner):
             for payload in payloads[:5]:
                 self._spend()
                 try:
-                    res = session.get(url, timeout=self.timeout,
-                                      headers={header_name: payload})
+                    res = raise_if_blocked(session.get(url, timeout=self.timeout,
+                                                       headers={header_name: payload}))
                     if payload in res.text:
                         snippet = _extract_snippet(res.text, payload)
                         result.findings.append(Finding(
@@ -594,7 +599,8 @@ class XssScanner(Scanner):
         marker     = "xssstored" + secrets.token_hex(4)
         submit_res = self._submit(session, form_url, method,
                                   self._build_data(form, field_name, marker))
-        if not submit_res:
+        if submit_res is None:
+            self._probe_failures += 1          # R9
             return
 
         # Kontrol listesi: form yanıt URL'i + önceden toplanan crawl sayfaları
@@ -608,7 +614,7 @@ class XssScanner(Scanner):
         for page_url in candidates[:_MAX_STORED_CHECK]:
             self._spend()
             try:
-                check_res = session.get(page_url, timeout=self.timeout)
+                check_res = raise_if_blocked(session.get(page_url, timeout=self.timeout))
                 if marker in check_res.text:
                     stored_page = page_url
                     stored_body = check_res.text
@@ -626,11 +632,11 @@ class XssScanner(Scanner):
         for payload in payloads:
             pay_res = self._submit(session, form_url, method,
                                    self._build_data(form, field_name, payload))
-            if not pay_res:
+            if pay_res is None:
                 continue
             self._spend()
             try:
-                verify_res = session.get(stored_page, timeout=self.timeout)
+                verify_res = raise_if_blocked(session.get(stored_page, timeout=self.timeout))
                 if payload in verify_res.text:
                     snippet = _extract_snippet(verify_res.text, payload)
                     result.findings.append(Finding(
@@ -785,6 +791,7 @@ class XssScanner(Scanner):
         self._probe_failures = 0
         stored_skipped  = 0
         budget_hit      = False
+        blocked_hit     = False
         tested_forms    = 0
         tested_fields   = 0
         fields_over     = 0
@@ -792,6 +799,7 @@ class XssScanner(Scanner):
         tested_params   = len([k for k in parse_qs(urlparse(target).query, keep_blank_values=True)
                                if not _is_csrf(k)])
         try:
+            raise_if_blocked(response)                    # R9: hedef sayfa zaten engelli
             self._test_headers(target, session, result)
             self._test_url_params(target, session, result)
 
@@ -815,6 +823,9 @@ class XssScanner(Scanner):
                                                 session, result, crawl_pages)
                     else:
                         stored_skipped += 1
+        except ProbeBlocked as blocked:
+            blocked_hit = True
+            result.findings.append(blocked_finding(BLOCKED_TITLE, "XSS", target, blocked))
         except _RequestBudgetExhausted:
             budget_hit = True
             result.findings.append(Finding(
@@ -837,6 +848,8 @@ class XssScanner(Scanner):
             incomplete = []
             if budget_hit:
                 incomplete.append("istek sınırı doldu")
+            if blocked_hit:
+                incomplete.append("engelleme yanıtı (WAF / rate-limit)")
             if len(forms) > self.max_forms:
                 incomplete.append(f"form sınırı aşıldı ({len(forms) - self.max_forms} form test edilmedi)")
             if fields_over:

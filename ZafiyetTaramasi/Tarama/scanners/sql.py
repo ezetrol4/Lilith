@@ -9,6 +9,7 @@ from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingSta
 from . import owasp as owasp_2025
 from .credential_guard import credential_endpoint_reason, credential_form_reason, not_assessed_finding
 from .probe_boundary import default_skip_findings, not_executed_finding, require_flags
+from .response_semantics import ProbeBlocked, blocked_finding, both_ordinary, raise_if_blocked
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
 from ..services.assessment_failure import public_failure_message
@@ -265,10 +266,11 @@ class SqlInjectionScanner(Scanner):
                 session: requests.Session, timeout: float | None = None) -> requests.Response | None:
         t = timeout or self.timeout
         try:
-            return session.post(url, data=data, timeout=t) if method == "post" \
-                   else session.get(url, params=data, timeout=t)
+            res = session.post(url, data=data, timeout=t) if method == "post" \
+                  else session.get(url, params=data, timeout=t)
         except requests.RequestException:
-            return None
+            return None                                   # yanıt yok — kanıt değil
+        return raise_if_blocked(res)                      # R9: WAF/rate-limit → tüm yoklamalar durur
 
     # -----------------------------------------------------------------------
     # Hata tespiti + snippet
@@ -311,7 +313,7 @@ class SqlInjectionScanner(Scanner):
         for payload in _ERROR_PAYLOADS:
             data = self._build_data(details, field, payload)
             res  = self._submit(url, method, data, session)
-            if res and self._new_sql_error(baseline_res, res):
+            if res is not None and self._new_sql_error(baseline_res, res):   # R9: 500 sayfası dahil
                 snippet  = self._error_snippet(res)
                 evidence = f"URL: {url} | Alan: {field} | Payload: {payload}"
                 if snippet:
@@ -340,7 +342,7 @@ class SqlInjectionScanner(Scanner):
         for true_p, false_p in _BOOLEAN_PAIRS:
             true_res  = self._submit(url, method, self._build_data(details, field, true_p),  session)
             false_res = self._submit(url, method, self._build_data(details, field, false_p), session)
-            if not true_res or not false_res:
+            if not both_ordinary(true_res, false_res):    # R9: yanıtsız / 4xx / 5xx çift kanıt değil
                 continue
             true_body  = true_res.content.decode(errors="replace")
             false_body = false_res.content.decode(errors="replace")
@@ -381,7 +383,7 @@ class SqlInjectionScanner(Scanner):
         """Bulunan true/false farkını bir kez daha göndererek doğrular (sınırlı, tek tekrar)."""
         true_res  = self._submit(url, method, self._build_data(details, field, true_p),  session)
         false_res = self._submit(url, method, self._build_data(details, field, false_p), session)
-        if not true_res or not false_res:
+        if not both_ordinary(true_res, false_res):        # R9
             return False
         ratio = SequenceMatcher(
             None,
@@ -457,7 +459,7 @@ class SqlInjectionScanner(Scanner):
         """
         baseline_data = self._build_data(details, field, "test")
         baseline_res  = self._submit(url, method, baseline_data, session)
-        if not baseline_res:
+        if not both_ordinary(baseline_res):               # R9: hata sayfası referans olamaz
             return False
         baseline_body = baseline_res.content.decode(errors="replace")
 
@@ -466,12 +468,14 @@ class SqlInjectionScanner(Scanner):
             payload = f"' ORDER BY {n}-- -"
             data    = self._build_data(details, field, payload)
             res     = self._submit(url, method, data, session)
-            if not res:
+            if res is None:
                 continue
             body = res.content.decode(errors="replace")
-            if self._has_sql_error(res) or _ORDER_BY_PATTERN.search(body):
+            if self._has_sql_error(res) or _ORDER_BY_PATTERN.search(body):   # DB'ye özgü metin: her durum
                 col_count = max(1, n - 1)
                 break
+            if not both_ordinary(res):                    # R9: generic 4xx/5xx sütun sınırı kurmaz
+                continue
             ratio = SequenceMatcher(None, baseline_body, body).ratio()
             if ratio < _BOOL_DIFF_THRESHOLD and n > 1:
                 col_count = n - 1
@@ -484,7 +488,7 @@ class SqlInjectionScanner(Scanner):
         payload = f"' UNION SELECT {nulls}-- -"
         data    = self._build_data(details, field, payload)
         res     = self._submit(url, method, data, session)
-        if not res:
+        if not both_ordinary(res):                        # R9: hata yanıtı UNION farkı değildir
             return False
 
         body  = res.content.decode(errors="replace")
@@ -533,14 +537,14 @@ class SqlInjectionScanner(Scanner):
         # DB hatasından ayırmak ve zaten var olan hata metnini elemek için (CLAUDE.md 2.7)
         baseline_body_map = {field: "lilith_baseline" for field in _JSON_FIELDS}
         try:
-            baseline_res = session.post(url, json=baseline_body_map, timeout=self.timeout)
+            baseline_res = raise_if_blocked(session.post(url, json=baseline_body_map, timeout=self.timeout))
         except requests.RequestException:
             baseline_res = None
 
         for payload in _ERROR_PAYLOADS[:6]:
             body = {field: payload for field in _JSON_FIELDS}
             try:
-                res = session.post(url, json=body, timeout=self.timeout)
+                res = raise_if_blocked(session.post(url, json=body, timeout=self.timeout))
             except requests.RequestException:
                 continue
             if self._new_sql_error(baseline_res, res):
@@ -576,7 +580,7 @@ class SqlInjectionScanner(Scanner):
         payload = "' OR SLEEP(0)-- "
         data    = self._build_data(details, field, payload)
         submit_res = self._submit(url, method, data, session)
-        if not submit_res:
+        if not both_ordinary(submit_res):                 # R9: kabul edilmeyen gönderim → izleme yok
             return False
 
         # Gönderim sonrası gerçek redirect hedefi, tahmin edilen yollardan daha güçlü
@@ -595,7 +599,7 @@ class SqlInjectionScanner(Scanner):
 
         for check_url in check_urls[:5]:
             try:
-                res = session.get(check_url, timeout=self.timeout)
+                res = raise_if_blocked(session.get(check_url, timeout=self.timeout))
             except requests.RequestException:
                 continue
             if self._has_sql_error(res):
@@ -646,7 +650,7 @@ class SqlInjectionScanner(Scanner):
             baseline_injected = {k: ("lilith_baseline" if k == param_name else v) for k, v in flat.items()}
             baseline_url = urlunparse(parsed._replace(query=urlencode(baseline_injected)))
             try:
-                baseline_res = session.get(baseline_url, timeout=self.timeout)
+                baseline_res = raise_if_blocked(session.get(baseline_url, timeout=self.timeout))
             except requests.RequestException:
                 baseline_res = None
 
@@ -656,7 +660,7 @@ class SqlInjectionScanner(Scanner):
                 injected = {k: (payload if k == param_name else v) for k, v in flat.items()}
                 test_url = urlunparse(parsed._replace(query=urlencode(injected)))
                 try:
-                    res = session.get(test_url, timeout=self.timeout)
+                    res = raise_if_blocked(session.get(test_url, timeout=self.timeout))
                     if self._new_sql_error(baseline_res, res):
                         snippet  = self._error_snippet(res)
                         evidence = f"URL: {test_url} | Parametre: {param_name} | Payload: {payload}"
@@ -691,8 +695,10 @@ class SqlInjectionScanner(Scanner):
                     inj = {k: (p if k == _pn else v) for k, v in _flat.items()}
                     return urlunparse(_parsed._replace(query=urlencode(inj)))
                 try:
-                    r_true  = session.get(_make(true_p),  timeout=self.timeout)
-                    r_false = session.get(_make(false_p), timeout=self.timeout)
+                    r_true  = raise_if_blocked(session.get(_make(true_p),  timeout=self.timeout))
+                    r_false = raise_if_blocked(session.get(_make(false_p), timeout=self.timeout))
+                    if not both_ordinary(r_true, r_false):    # R9: durum farkı tek başına kanıt değil
+                        continue
                     ratio = SequenceMatcher(
                         None,
                         r_true.content.decode(errors="replace"),
@@ -752,49 +758,55 @@ class SqlInjectionScanner(Scanner):
 
         time_skipped = 0
 
-        # URL parametrelerini test et
-        self._test_url_params(target, baseline, session, result)
+        try:
+            raise_if_blocked(response)                    # R9: hedef sayfa zaten engelli
+            # URL parametrelerini test et
+            self._test_url_params(target, baseline, session, result)
 
-        # JSON endpoint testi (hedef URL'nin kendisi API ise)
-        self._test_json_injection(target, session, result)
+            # JSON endpoint testi (hedef URL'nin kendisi API ise)
+            self._test_json_injection(target, session, result)
 
-        # Form alanlarını test et
-        for form in forms[:self.max_forms]:
-            details    = self._form_details(form)
-            action_url = urljoin(target, details["action"] or target)
-            method     = details["method"]
+            # Form alanlarını test et
+            for form in forms[:self.max_forms]:
+                details    = self._form_details(form)
+                action_url = urljoin(target, details["action"] or target)
+                method     = details["method"]
 
-            # Kimlik bilgisi işleyen formlara payload gönderilmez (P0-4.1) — değerlendirilmedi
-            reason = credential_form_reason(form, action_url)
-            if reason:
-                result.findings.append(not_assessed_finding(action_url, reason))
-                continue
-
-            # Form action URL'si JSON endpoint mi?
-            self._test_json_injection(action_url, session, result)
-
-            for field in self._injectable_fields(details)[:self.max_fields_per_form]:
-                # 1. Hata bazlı (hızlı)
-                if self._test_error_based(action_url, method, details, field, session, result):
+                # Kimlik bilgisi işleyen formlara payload gönderilmez (P0-4.1) — değerlendirilmedi
+                reason = credential_form_reason(form, action_url)
+                if reason:
+                    result.findings.append(not_assessed_finding(action_url, reason))
                     continue
 
-                # 2. Boolean bazlı
-                if self._test_boolean_based(action_url, method, details, field, session, result):
-                    continue
+                # Form action URL'si JSON endpoint mi?
+                self._test_json_injection(action_url, session, result)
 
-                # 3. UNION bazlı
-                if self._test_union_based(action_url, method, details, field, session, result):
-                    continue
+                for field in self._injectable_fields(details)[:self.max_fields_per_form]:
+                    # 1. Hata bazlı (hızlı)
+                    if self._test_error_based(action_url, method, details, field, session, result):
+                        continue
 
-                # 4. İkinci dereceden
-                if self._test_second_order(target, action_url, method, details, field, session, result):
-                    continue
+                    # 2. Boolean bazlı
+                    if self._test_boolean_based(action_url, method, details, field, session, result):
+                        continue
 
-                # 5. Zaman bazlı (yavaş, son çare) — varsayılan KAPALI (R1)
-                if self.time_based_probes:
-                    self._test_time_based(action_url, method, details, field, baseline, session, result)
-                else:
-                    time_skipped += 1
+                    # 3. UNION bazlı
+                    if self._test_union_based(action_url, method, details, field, session, result):
+                        continue
+
+                    # 4. İkinci dereceden
+                    if self._test_second_order(target, action_url, method, details, field, session, result):
+                        continue
+
+                    # 5. Zaman bazlı (yavaş, son çare) — varsayılan KAPALI (R1)
+                    if self.time_based_probes:
+                        self._test_time_based(action_url, method, details, field, baseline, session, result)
+                    else:
+                        time_skipped += 1
+        except ProbeBlocked as blocked:
+            result.findings.append(blocked_finding(
+                "SQL enjeksiyonu testi durduruldu: engelleme yanıtı", "SQL enjeksiyonu", target, blocked))
+            return result
 
         if time_skipped:
             result.findings.append(self._time_not_executed(target, f"Atlanan alan: {time_skipped}"))
