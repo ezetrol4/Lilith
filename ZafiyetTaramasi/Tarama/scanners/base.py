@@ -124,6 +124,10 @@ def summarize_findings(findings) -> dict:
     }
 
     for finding in findings:
+        # ORM satırı (ScanFinding) → raporlama görünümü: eski kayıtlar API ile AYNI sayılır
+        reported = getattr(finding, "reported", None)
+        if callable(reported):
+            finding = reported()
         counts["total_findings"] += 1
 
         status = _as_status(finding.status)

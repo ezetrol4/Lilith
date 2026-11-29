@@ -10,7 +10,8 @@ from .scanners.ports import PortScanner
 from .scanners.sql import SqlInjectionScanner
 from .scanners.xss import XssScanner
 from .scanners.base import summarize_findings
-from .services.evidence_redaction import redact_sensitive_text, redact_sensitive_url
+from .services.assessment_failure import sanitize_failure_message
+from .services.evidence_redaction import redact_sensitive_url
 from .services.ssrf_guard import PUBLIC_INVALID_URL_MESSAGE, SSRFError, validate_url
 from .services.scan_runner import start_scan
 from .models import ScanJob
@@ -97,7 +98,7 @@ def check_headers(request):
 
     return JsonResponse({
         "url_param": redact_sensitive_url(result.target),
-        "error": redact_sensitive_text(result.error),
+        "error": sanitize_failure_message(result.error),   # R3: yalnızca sabit mesaj
         "findings": [f.to_dict() for f in result.findings],
     })
 
@@ -115,7 +116,7 @@ def scan_test(request):
 
     return JsonResponse({
         "target": redact_sensitive_url(result.target),
-        "error": redact_sensitive_text(result.error),
+        "error": sanitize_failure_message(result.error),   # R3: yalnızca sabit mesaj
         "findings": [f.to_dict() for f in result.findings],
     })
 
@@ -161,7 +162,7 @@ def check_xss_scan(request):
     return JsonResponse({
         "xss_scanurl": redact_sensitive_url(result.target),
         "xss_infotest": f"[+] {redact_sensitive_url(result.target)} adresinde {forms_count} form bulundu.",
-        "error": redact_sensitive_text(result.error),
+        "error": sanitize_failure_message(result.error),   # R3: yalnızca sabit mesaj
         "findings": [
             f.to_dict()
             for f in result.findings
@@ -196,8 +197,10 @@ def scan_status(request, job_id):
     # ThreadPoolExecutor tamamlanma sırası deterministik değildir — API çıktısı için
     # gerçek risk sırasına göre (CRITICAL→INFO), eşitlikte scanner/title/affected_url/
     # parameter'a göre sabit bir sıralama uygulanır (CLAUDE.md §5).
+    # Raporlama görünümü (R3/R7 eski kayıtlar normalize; DB'ye yazılmaz): sıralama, özet ve
+    # bulgu listesi AYNI değerlerden üretilir — dashboard sayıları listeyle tutarlı kalır.
     findings = sorted(
-        job.findings.all(),
+        (f.reported() for f in job.findings.all()),
         key=lambda f: (
             f.severity_rank,
             f.scanner,

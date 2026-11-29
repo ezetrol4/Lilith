@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from .evidence_redaction import redact_sensitive_text, redact_sensitive_url
 from .orchestrator import run_full_scan
-from .safe_http import OUTBOUND_BLOCKED_MESSAGE
+from .assessment_failure import SCAN_ERROR_TITLE, failure_description, failure_evidence
 from ..models import ScanJob, ScanFinding
 
 logger = logging.getLogger(__name__)
@@ -21,17 +21,20 @@ def _save_report(job: ScanJob, report) -> None:
                         report.integrity, report.error_disclosure,
                         report.cmd, report.nosql]:
         if scan_result.error:
-            # SSRF politikasının engellediği istek, hedefe ait bir zafiyet değildir —
-            # vulnerability sayısına katılan MEDIUM bir bulgu üretmemeli.
-            blocked = scan_result.error == OUTBOUND_BLOCKED_MESSAGE
+            # R3: değerlendirme hatası (istisna, ağ, zaman aşımı, TLS, SSRF engeli) hedefe ait
+            # bir zafiyet DEĞİLDİR — INFO / INFORMATIONAL, kanıt `Sonuç: INCOMPLETE|ERROR`.
+            # Yalnızca beyaz listedeki sabit mesaj saklanır; istisna metni (URL, kimlik
+            # bilgisi, iç adres) kalıcı kayda / API'ye girmez. Aynı scanner'ın kısmi bulguları
+            # aşağıda yine saklanır.
             findings.append(ScanFinding(
                 job=job,
                 scanner=scan_result.scanner,
-                severity='INFO' if blocked else 'MEDIUM',
-                title='Tarama hatası',
-                # Hata metni istisna mesajından gelebilir (URL, yanıt parçası)
-                evidence=redact_sensitive_text(scan_result.error),
-                status='INFORMATIONAL' if blocked else '',
+                severity='INFO',
+                title=SCAN_ERROR_TITLE,
+                evidence=failure_evidence(scan_result.error),
+                confidence='HIGH',
+                status='INFORMATIONAL',
+                description=failure_description(),
             ))
         for finding in scan_result.findings:
             # Kalıcılık sınırında defense-in-depth: Finding oluşturulduktan sonra

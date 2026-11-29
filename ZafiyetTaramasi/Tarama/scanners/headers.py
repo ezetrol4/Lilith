@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from ..services.safe_http import safe_session
+from ..services.assessment_failure import public_failure_message
 
 
 # P0-5: güvenlik header'ları A02 açıklamasında açıkça adlandırılır ("does not send security
@@ -102,10 +103,10 @@ class HeaderScanner(Scanner):
             # urllib yerine SSRF korumalı istemci: yönlendirme hedefleri de doğrulanır
             response = safe_session().get(target, timeout=self.timeout)
         except requests.RequestException as e:
-            result.error = f"Bağlantı hatası: {e}"
+            result.error = public_failure_message(e)   # R3: istisna metni dışarı çıkmaz
             return result
         except Exception as e:
-            result.error = str(e)
+            result.error = public_failure_message(e)
             return result
 
         self._analyze(result, response.headers, target, is_https)

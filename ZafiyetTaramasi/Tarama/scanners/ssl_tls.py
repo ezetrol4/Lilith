@@ -7,6 +7,7 @@ from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingSta
 from . import owasp as owasp_2025
 from ..services.safe_http import OUTBOUND_BLOCKED_MESSAGE
 from ..services.safe_socket import OutboundConnectionBlocked, connect_validated
+from ..services.assessment_failure import public_failure_message
 
 
 # A04 açıklaması: zayıf protokol/algoritma, TLS zorlanmaması ve "Is the received server
@@ -93,10 +94,10 @@ class SslScanner(Scanner):
             result.error = OUTBOUND_BLOCKED_MESSAGE
             return result
         except (socket.timeout, ConnectionRefusedError, OSError) as e:
-            result.error = f"SSL bağlantısı başarısız: {e}"
+            result.error = public_failure_message(e)   # R3: TLS/bağlantı hatası → sabit mesaj
             return result
         except ssl.SSLError as e:
-            result.error = f"SSL hatası: {e}"
+            result.error = public_failure_message(e)
             return result
 
         # Protokol bulgusu
