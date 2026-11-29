@@ -25,6 +25,7 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse, quo
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from .credential_guard import credential_form_reason, not_assessed_finding
+from .probe_boundary import default_skip_findings, not_executed_finding, require_flags
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
 
@@ -209,16 +210,19 @@ class _ProbeBlocked(Exception):
 
 class CmdInjectionScanner(Scanner):
     def __init__(self, session: requests.Session | None = None, timeout: float = 12.0,
-                 max_forms: int = 3, max_fields_per_form: int = 3, *, time_based_probes: bool = False):
-        # Zaman bazlı kör yoklamalar sunucuda bilinçli olarak komut (sleep/ping) çalıştırmaya
-        # ve iş parçacığı tutmaya çalışır; alan başına 16 isteğe kadar çıkar. Varsayılan KAPALI;
+                 max_forms: int = 3, max_fields_per_form: int = 3, *,
+                 active_probes: bool = False, time_based_probes: bool = False):
+        # V1.1 R2 (CLAUDE.md §5): varsayılan taramada HİÇBİR komut payload'ı gönderilmez —
+        # çıktı bazlı (`cat /etc/passwd`, `id`, `type win.ini`: salt-okunur komutlar da üretimde
+        # otomatik olarak güvenli DEĞİLDİR), hata bazlı ve zaman bazlı (sleep/ping: komut
+        # çalıştırır, iş parçacığı tutar). Zaman bazlı ayrıca active_probes ister. İkisi de
         # yalnızca kodla (kontrollü lab / test) açılır — istek/ayar/ortam değişkeni açamaz.
-        if not isinstance(time_based_probes, bool):
-            raise TypeError("time_based_probes bool olmalıdır")
+        require_flags(active_probes, time_based_probes=time_based_probes)
         self._external_session   = session
         self.timeout             = timeout
         self.max_forms           = max_forms
         self.max_fields_per_form = max_fields_per_form
+        self.active_probes       = active_probes
         self.time_based_probes   = time_based_probes
 
     def _make_session(self) -> SafeSession:
@@ -587,6 +591,15 @@ class CmdInjectionScanner(Scanner):
             evidence=str(len(forms)),
         ))
 
+        if not self.active_probes:
+            # Varsayılan sınır (R2): komut payload'ı YOK; atlanan yüzeyler NOT_ASSESSED
+            skipped, in_scope = default_skip_findings(
+                target=target, forms=forms, max_forms=self.max_forms, technique="Komut enjeksiyonu")
+            result.findings.extend(skipped)
+            if in_scope:
+                result.findings.append(self._time_not_executed(target, f"Kapsamdaki form: {in_scope}"))
+            return result
+
         time_skipped = 0
         try:
             # URL parametrelerini test et
@@ -634,16 +647,15 @@ class CmdInjectionScanner(Scanner):
             return result
 
         if time_skipped:
-            result.findings.append(Finding(
-                severity=Severity.INFO,
-                title="Kör (zaman bazlı) komut enjeksiyonu testi yürütülmedi",
-                evidence=f"Sonuç: NOT_EXECUTED — zaman bazlı yoklamalar varsayılan olarak kapalı | "
-                         f"Atlanan alan: {time_skipped}",
-                confidence=Confidence.HIGH,
-                status=FindingStatus.INFORMATIONAL,
-                description="Time-based blind probes deliberately make the server execute delaying commands "
-                            "and hold workers, so they are disabled in default scans. Blind command injection "
-                            "was not assessed for the listed fields — this is not a SECURE result.",
-                affected_url=target,
-            ))
+            result.findings.append(self._time_not_executed(target, f"Atlanan alan: {time_skipped}"))
         return result
+
+    @staticmethod
+    def _time_not_executed(target: str, detail: str) -> Finding:
+        return not_executed_finding(
+            "Kör (zaman bazlı) komut enjeksiyonu testi yürütülmedi", target,
+            f"zaman bazlı yoklamalar varsayılan olarak kapalı | {detail}",
+            "Time-based blind probes deliberately make the server execute delaying commands "
+            "and hold workers, so they are disabled in default scans. Blind command injection "
+            "was not assessed for the listed fields — this is not a SECURE result.",
+        )

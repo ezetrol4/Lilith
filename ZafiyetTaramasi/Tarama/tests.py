@@ -94,6 +94,21 @@ def _http_response(status: int, text: str = '', url: str = 'https://example.com/
     return response
 
 
+# V1.1 R1/R2: aktif enjeksiyon yoklamaları varsayılan KAPALI. Tespit mantığını sınayan
+# mock'lu regresyon testleri bunları yalnızca KODLA, açıkça açar (kontrollü lab fixture'ı).
+_LAB_PROBE_FLAGS = {
+    'SqlInjectionScanner':   {'active_probes': True},
+    'NoSqlInjectionScanner': {'active_probes': True},
+    'CmdInjectionScanner':   {'active_probes': True},
+    'XssScanner':            {'active_probes': True, 'stored_probes': True},
+}
+
+
+def _lab_scanner(scanner_cls, **extra):
+    """Enjeksiyon scanner'ını lab bayraklarıyla kurar (diğer scanner'lar için bayraksız)."""
+    return scanner_cls(**{**_LAB_PROBE_FLAGS.get(scanner_cls.__name__, {}), **extra})
+
+
 def _public_dns(ip: str = '93.184.216.34'):
     """getaddrinfo yerine: her host'u verilen public IP'ye çözer (gerçek DNS yok)."""
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -662,7 +677,7 @@ class SqlScannerTest(TestCase):
         instance = MockSession.return_value
         instance.get.return_value.content = b'<html><body>No forms here.</body></html>'
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         self.assertIsNone(result.error)
         forms = next(f for f in result.findings if f.title == 'forms_detected')
@@ -688,7 +703,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -712,7 +727,7 @@ class SqlScannerTest(TestCase):
         # hata sayfası şablonu gibi) — bu payload'ın tetiklediği YENİ bir kanıt değildir.
         instance.post.return_value.content = b'you have an error in your sql syntax'
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         error_based = [f for f in result.findings if 'Database Error Triggered' in f.title]
         self.assertEqual(error_based, [])
@@ -727,7 +742,7 @@ class SqlScannerTest(TestCase):
         )
         instance.post.return_value.content = b'<html>Welcome back!</html>'
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertEqual(high, [])
@@ -760,7 +775,7 @@ class SqlScannerTest(TestCase):
         instance.get.return_value.content = form_html
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         medium = [f for f in result.findings if f.severity == Severity.MEDIUM]
         self.assertTrue(len(medium) > 0)
@@ -784,7 +799,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -809,7 +824,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         boolean_findings = [f for f in result.findings if 'Boolean' in f.title]
         self.assertEqual(boolean_findings, [])
@@ -837,7 +852,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         boolean_findings = [f for f in result.findings if 'Boolean' in f.title]
         self.assertTrue(len(boolean_findings) > 0)
@@ -873,7 +888,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         boolean_findings = [f for f in result.findings if 'Boolean' in f.title]
         self.assertTrue(len(boolean_findings) > 0)
@@ -896,12 +911,13 @@ class SqlScannerTest(TestCase):
         # Her _submit çağrısı için bir (başlangıç, bitiş) çifti tüketilir.
         times = iter([
             0.0, 0.2,     # scan() baseline GET ölçümü (hızlı)
+            5.0, 5.2,     # R1: aynı uç noktaya zararsız değer — referans süre (hızlı)
             10.0, 13.5,   # ilk zaman bazlı payload — anormal derecede yavaş (tek seferlik sıçrama)
             20.0, 20.2,   # doğrulama tekrarı — normal hız, tekrarlanmıyor
         ])
         mock_time.side_effect = lambda: next(times, 999.0)
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True, time_based_probes=True).scan('https://example.com')
 
         time_findings = [f for f in result.findings if 'Time-Based' in f.title]
         self.assertTrue(len(time_findings) > 0)
@@ -922,12 +938,13 @@ class SqlScannerTest(TestCase):
 
         times = iter([
             0.0, 0.1,     # baseline GET (hızlı)
+            5.0, 5.1,     # R1: aynı uç noktaya zararsız değer — referans süre (hızlı)
             10.0, 13.5,   # ilk zaman bazlı payload — yavaş
             20.0, 23.6,   # doğrulama tekrarı — yine yavaş, tutarlı
         ])
         mock_time.side_effect = lambda: next(times, 999.0)
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True, time_based_probes=True).scan('https://example.com')
 
         time_findings = [f for f in result.findings if 'Time-Based' in f.title]
         self.assertTrue(len(time_findings) > 0)
@@ -948,7 +965,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com/api/users')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com/api/users')
 
         json_findings = [f for f in result.findings if 'JSON' in f.title]
         self.assertEqual(json_findings, [])
@@ -970,7 +987,7 @@ class SqlScannerTest(TestCase):
 
         instance.get.side_effect = get_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com?id=1')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com?id=1')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -990,7 +1007,7 @@ class SqlScannerTest(TestCase):
         # SQL error sadece csrftoken alanına gönderirsek → ama biz göndermiyoruz
         instance.post.return_value.content = b'<html>OK</html>'
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         # csrf alanına enjeksiyon gönderilmediğinden hiç HIGH bulgu olmamalı
         high = [f for f in result.findings if f.severity == Severity.HIGH]
@@ -1015,7 +1032,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -1053,7 +1070,7 @@ class SqlScannerTest(TestCase):
         instance.get.return_value.content = form_html
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         union_findings = [f for f in result.findings if 'UNION' in f.title]
         # UNION tespiti yapılmış olabilir; en azından hata olmadan tarama tamamlanmalı
@@ -1076,7 +1093,7 @@ class SqlScannerTest(TestCase):
 
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com/api/users')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com/api/users')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -1092,7 +1109,7 @@ class SqlScannerTest(TestCase):
         instance.get.return_value.content = b'<html><body>No forms</body></html>'
         instance.post.return_value.content = b'you have an error in your sql syntax'
 
-        result = SqlInjectionScanner().scan('https://example.com/login')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com/login')
 
         json_findings = [f for f in result.findings if 'JSON' in f.title]
         self.assertEqual(json_findings, [])
@@ -1133,7 +1150,7 @@ class SqlScannerTest(TestCase):
         instance.get.side_effect  = get_side_effect
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         second_order = [f for f in result.findings if 'Second-Order' in f.title]
         self.assertTrue(len(second_order) > 0)
@@ -1178,7 +1195,7 @@ class SqlScannerTest(TestCase):
         instance.get.side_effect = get_side_effect
         instance.post.side_effect = post_side_effect
 
-        result = SqlInjectionScanner().scan('https://example.com')
+        result = SqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         second_order = [f for f in result.findings if 'Second-Order' in f.title]
         self.assertTrue(len(second_order) > 0)
@@ -1216,7 +1233,7 @@ class XssScannerTest(TestCase):
         instance.get.return_value.text = html
         instance.get.return_value.content = html.encode()
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         self.assertIsNone(result.error)
         titles = [f.title for f in result.findings]
@@ -1233,7 +1250,7 @@ class XssScannerTest(TestCase):
         # POST: gönderilen q değerini olduğu gibi yansıt (probe + payload)
         instance.post.side_effect = self._echo_post('q')
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -1257,7 +1274,7 @@ class XssScannerTest(TestCase):
         instance.post.return_value = safe
         instance.post.side_effect = None
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertEqual(high, [])
@@ -1279,7 +1296,7 @@ class XssScannerTest(TestCase):
         instance.post.return_value = safe
         instance.post.side_effect = None
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH and 'XSS' in f.title]
         self.assertEqual(high, [])
@@ -1304,7 +1321,7 @@ class XssScannerTest(TestCase):
 
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         reflected = [f for f in result.findings if 'Reflected XSS' in f.title]
         self.assertEqual(reflected, [])
@@ -1329,7 +1346,7 @@ class XssScannerTest(TestCase):
 
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         reflected = [f for f in result.findings if 'Reflected XSS' in f.title]
         self.assertEqual(reflected, [])
@@ -1352,7 +1369,7 @@ class XssScannerTest(TestCase):
 
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -1375,7 +1392,7 @@ class XssScannerTest(TestCase):
         instance.post.return_value = fixed
         instance.post.side_effect = None
 
-        XssScanner().scan('https://example.com')
+        XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         # Reflected probe (1) + stored marker (1) = 2; XSS payload'ı yok
         self.assertEqual(instance.post.call_count, 2)
@@ -1394,7 +1411,7 @@ class XssScannerTest(TestCase):
         res.content = html.encode()
         instance.get.return_value = res
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings
                 if f.severity == Severity.HIGH and 'DOM' in f.title]
@@ -1419,7 +1436,7 @@ class XssScannerTest(TestCase):
         res.content = html.encode()
         instance.get.return_value = res
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         med = [f for f in result.findings
                if f.severity == Severity.MEDIUM and 'DOM' in f.title]
@@ -1443,7 +1460,7 @@ class XssScannerTest(TestCase):
         res.content = html.encode()
         instance.get.return_value = res
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         dom_findings = [f for f in result.findings if 'DOM' in f.title]
         self.assertEqual(dom_findings, [])
@@ -1463,7 +1480,7 @@ class XssScannerTest(TestCase):
         res.content = html.encode()
         instance.get.return_value = res
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         dom_findings = [f for f in result.findings if 'DOM' in f.title]
         self.assertTrue(len(dom_findings) > 0)
@@ -1485,7 +1502,7 @@ class XssScannerTest(TestCase):
         res.content = html.encode()
         instance.get.return_value = res
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         dom_findings = [f for f in result.findings if 'DOM' in f.title]
         self.assertTrue(len(dom_findings) > 0)
@@ -1530,7 +1547,7 @@ class XssScannerTest(TestCase):
         instance.get.side_effect = get_side
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         high_stored = [f for f in result.findings
                        if f.severity == Severity.HIGH and 'Stored' in f.title]
@@ -1583,7 +1600,7 @@ class XssScannerTest(TestCase):
         instance.get.side_effect = get_side
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         med_stored = [f for f in result.findings
                       if f.severity == Severity.MEDIUM and 'Stored' in f.title]
@@ -1617,7 +1634,7 @@ class XssScannerTest(TestCase):
         instance.get.side_effect = get_side
         instance.post.side_effect = post_side
 
-        result = XssScanner().scan('https://example.com')
+        result = XssScanner(active_probes=True, stored_probes=True).scan('https://example.com')
 
         stored = [f for f in result.findings if 'Stored' in f.title]
         self.assertEqual(stored, [])
@@ -2668,7 +2685,7 @@ class CmdInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         crit = [f for f in result.findings if f.severity == Severity.CRITICAL]
         self.assertTrue(len(crit) > 0)
@@ -2688,7 +2705,7 @@ class CmdInjectionScannerTest(TestCase):
         # payload'dan bağımsız olarak TÜM yanıtlar aynı içeriği döndürüyor.
         instance.post.return_value.content = b'<html>Profile: uid=1000(demo) gid=1000(demo)</html>'
 
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -2709,7 +2726,7 @@ class CmdInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -2730,7 +2747,7 @@ class CmdInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -2750,7 +2767,7 @@ class CmdInjectionScannerTest(TestCase):
         ])
         mock_time.side_effect = lambda: next(times, 999.0)
 
-        result = CmdInjectionScanner(time_based_probes=True).scan('https://example.com')  # P0-6: lab-only
+        result = CmdInjectionScanner(active_probes=True, time_based_probes=True).scan('https://example.com')  # P0-6: lab-only
 
         time_findings = [f for f in result.findings if 'Blind Command Injection' in f.title]
         self.assertTrue(len(time_findings) > 0)
@@ -2772,7 +2789,7 @@ class CmdInjectionScannerTest(TestCase):
         ])
         mock_time.side_effect = lambda: next(times, 999.0)
 
-        result = CmdInjectionScanner(time_based_probes=True).scan('https://example.com')  # P0-6: lab-only
+        result = CmdInjectionScanner(active_probes=True, time_based_probes=True).scan('https://example.com')  # P0-6: lab-only
 
         time_findings = [f for f in result.findings if 'Blind Command Injection' in f.title]
         self.assertTrue(len(time_findings) > 0)
@@ -2795,7 +2812,7 @@ class CmdInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -2809,7 +2826,7 @@ class CmdInjectionScannerTest(TestCase):
         instance.get.return_value.content = self._FORM_HTML
         instance.post.return_value.content = b'<html>Pong: 8.8.8.8</html>'
 
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -2831,7 +2848,7 @@ class CmdInjectionScannerTest(TestCase):
             return r
 
         instance.get.side_effect = get_side
-        result = CmdInjectionScanner().scan('https://example.com?cmd=ping')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com?cmd=ping')
 
         crit = [f for f in result.findings if f.severity == Severity.CRITICAL]
         self.assertTrue(len(crit) > 0)
@@ -2843,7 +2860,7 @@ class CmdInjectionScannerTest(TestCase):
         instance = MockSession.return_value
         instance.get.return_value.content = b'<html><body>Static page</body></html>'
 
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
 
         self.assertIsNone(result.error)
         forms = next(f for f in result.findings if f.title == 'forms_detected')
@@ -2878,7 +2895,7 @@ class NoSqlInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -2896,7 +2913,7 @@ class NoSqlInjectionScannerTest(TestCase):
         # Uygulamanın normal hata sayfası şablonu her yanıtta "errmsg" içeriyor.
         instance.post.return_value.content = b'{"errmsg": "generic app error wrapper"}'
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -2911,7 +2928,7 @@ class NoSqlInjectionScannerTest(TestCase):
         instance.post.return_value.content = b'<html>Login failed</html>'
         instance.post.return_value.status_code = 200
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         confirmed = [f for f in result.findings if f.status == FindingStatus.CONFIRMED]
         self.assertEqual(confirmed, [])
@@ -2938,7 +2955,7 @@ class NoSqlInjectionScannerTest(TestCase):
         instance.get.return_value.content = self._FORM_HTML
         instance.post.side_effect = post_side
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
         self.assertIsNone(result.error)
 
         boolean_findings = [f for f in result.findings if 'Query Behavior Difference' in f.title]
@@ -2961,7 +2978,7 @@ class NoSqlInjectionScannerTest(TestCase):
 
         instance.post.side_effect = post_side
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         boolean_findings = [f for f in result.findings if 'Query Behavior Difference' in f.title]
         self.assertEqual(boolean_findings, [])
@@ -2983,7 +3000,7 @@ class NoSqlInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = NoSqlInjectionScanner().scan('https://example.com/api/users')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com/api/users')
 
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertTrue(len(high) > 0)
@@ -3004,7 +3021,7 @@ class NoSqlInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = NoSqlInjectionScanner().scan('https://example.com/api/users')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com/api/users')
 
         json_findings = [f for f in result.findings if 'JSON' in f.title and 'forms_detected' not in f.title]
         self.assertEqual(json_findings, [])
@@ -3027,7 +3044,7 @@ class NoSqlInjectionScannerTest(TestCase):
             return r
 
         instance.post.side_effect = post_side
-        result = NoSqlInjectionScanner().scan('https://example.com/api/users')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com/api/users')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -3039,7 +3056,7 @@ class NoSqlInjectionScannerTest(TestCase):
         instance.get.return_value.content = self._FORM_HTML
         instance.post.return_value.content = b'<html>Invalid credentials</html>'
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         dangerous = [f for f in result.findings if f.severity in (Severity.HIGH, Severity.CRITICAL)]
         self.assertEqual(dangerous, [])
@@ -3050,7 +3067,7 @@ class NoSqlInjectionScannerTest(TestCase):
         instance = MockSession.return_value
         instance.get.return_value.content = b'<html><body>Static page</body></html>'
 
-        result = NoSqlInjectionScanner().scan('https://example.com')
+        result = NoSqlInjectionScanner(active_probes=True).scan('https://example.com')
 
         self.assertIsNone(result.error)
         forms = next(f for f in result.findings if f.title == 'forms_detected')
@@ -3986,7 +4003,7 @@ class ScannerOutboundEnforcementTest(_SafeHttpTestBase):
                     self._TARGET: (200, {'Content-Type': 'text/html'},
                                    self._page_with_form('http://10.0.0.5/submit')),
                 })
-                result = scanner_cls().scan(self._TARGET)
+                result = _lab_scanner(scanner_cls).scan(self._TARGET)
                 self.assertIsNone(result.error)
                 self.assertNotIn('10.0.0.5', transport.hosts())
 
@@ -3995,7 +4012,7 @@ class ScannerOutboundEnforcementTest(_SafeHttpTestBase):
         transport = self._transport({
             self._TARGET: (200, {}, self._page_with_form('https://intranet.example/api/search')),
         })
-        result = XssScanner().scan(self._TARGET)
+        result = XssScanner(active_probes=True, stored_probes=True).scan(self._TARGET)
         self.assertIsNone(result.error)
         self.assertNotIn('intranet.example', transport.hosts())
 
@@ -4011,7 +4028,7 @@ class ScannerOutboundEnforcementTest(_SafeHttpTestBase):
         """N"""
         self._dns({'public.example': [_PUBLIC_IP]})
         transport = self._transport({self._TARGET: (200, {}, self._page_with_form('/search'))})
-        XssScanner().scan(self._TARGET)
+        XssScanner(active_probes=True, stored_probes=True).scan(self._TARGET)
         self.assertIn(('POST', 'https://public.example/search'), transport.requested)
 
     def test_target_redirecting_to_internal_address_not_followed(self):
@@ -7033,8 +7050,9 @@ class CredentialFormRecognitionTest(TestCase):
 
 
 class InjectionCredentialFormGuardTest(_SafeHttpTestBase):
-    """Varsayılan enjeksiyon taraması login formuna / auth ucuna hiçbir istek göndermez;
-    sıradan formlar test edilmeye devam eder."""
+    """Aktif enjeksiyon yoklaması (lab bayrakları) login formuna / auth ucuna hiçbir istek
+    göndermez; sıradan formlar test edilmeye devam eder. Varsayılan taramada ise hiçbir form
+    gönderilmez (R1/R2, DefaultActiveProbeBoundaryTest)."""
 
     _PAGE = ('<html><body>'
              '<form action="/login" method="post"><input name="username">'
@@ -7046,11 +7064,13 @@ class InjectionCredentialFormGuardTest(_SafeHttpTestBase):
         super().setUp()
         self._dns({'public.example': [_PUBLIC_IP]})
 
-    def test_default_injection_scans_skip_authentication_forms(self):
+    def test_active_injection_scans_skip_authentication_forms(self):
+        """Lab'da aktif yoklama açıkken bile kimlik bilgisi formu payload almaz (P0-4.1);
+        varsayılan sınır için bkz. DefaultActiveProbeBoundaryTest."""
         for scanner_cls in (SqlInjectionScanner, XssScanner, CmdInjectionScanner, NoSqlInjectionScanner):
             with self.subTest(scanner=scanner_cls.__name__):
                 transport = self._transport({_LAB + '/': (200, _HTML, self._PAGE)})
-                result = scanner_cls().scan(_LAB + '/')
+                result = _lab_scanner(scanner_cls).scan(_LAB + '/')
                 self.assertIsNone(result.error)
                 requested = [u for _m, u in transport.requested]
                 self.assertFalse([u for u in requested if u.startswith(_LAB + '/login')])
@@ -7066,7 +7086,7 @@ class InjectionCredentialFormGuardTest(_SafeHttpTestBase):
         for scanner_cls in (SqlInjectionScanner, XssScanner, CmdInjectionScanner, NoSqlInjectionScanner):
             with self.subTest(scanner=scanner_cls.__name__):
                 transport = self._transport({_LAB + '/': (200, _HTML, page)})
-                result = scanner_cls().scan(_LAB + '/')
+                result = _lab_scanner(scanner_cls).scan(_LAB + '/')
                 self.assertFalse([u for _m, u in transport.requested if '/signin' in u])
                 self.assertIn(NOT_ASSESSED_FORM_TITLE, [f.title for f in result.findings])
 
@@ -7074,7 +7094,7 @@ class InjectionCredentialFormGuardTest(_SafeHttpTestBase):
         for scanner_cls in (SqlInjectionScanner, NoSqlInjectionScanner):
             with self.subTest(scanner=scanner_cls.__name__):
                 transport = self._transport({_LAB + '/api/login': (200, {'Content-Type': 'application/json'}, '{}')})
-                result = scanner_cls().scan(_LAB + '/api/login')
+                result = _lab_scanner(scanner_cls).scan(_LAB + '/api/login')
                 self.assertEqual([m for m, _u in transport.requested], ['GET'])   # yalnızca ilk sayfa
                 finding = next(f for f in result.findings if f.title == NOT_ASSESSED_ENDPOINT_TITLE)
                 self.assertEqual(finding.status, FindingStatus.INFORMATIONAL)
@@ -7083,7 +7103,7 @@ class InjectionCredentialFormGuardTest(_SafeHttpTestBase):
         for scanner_cls in (SqlInjectionScanner, NoSqlInjectionScanner):
             with self.subTest(scanner=scanner_cls.__name__):
                 transport = self._transport({_LAB + '/api/users': (200, {'Content-Type': 'application/json'}, '{}')})
-                result = scanner_cls().scan(_LAB + '/api/users')
+                result = _lab_scanner(scanner_cls).scan(_LAB + '/api/users')
                 self.assertIn(('POST', _LAB + '/api/users'), transport.requested)
                 self.assertNotIn(NOT_ASSESSED_ENDPOINT_TITLE, [f.title for f in result.findings])
 
@@ -7321,7 +7341,7 @@ class OwaspBehavioralMappingTest(TestCase):
                             else b'you have an error in your sql syntax')
             return resp
         instance.post.side_effect = post
-        finding = next(f for f in SqlInjectionScanner().scan('https://example.com').findings
+        finding = next(f for f in SqlInjectionScanner(active_probes=True).scan('https://example.com').findings
                        if 'Database Error' in f.title)
         self.assertEqual(finding.to_dict()['owasp'], _A05)
         self.assertEqual(owasp_2025.owasp_edition(finding.to_dict()['owasp']), '2025')
@@ -7403,7 +7423,7 @@ class CmdEvidenceHardeningTest(TestCase):
         instance = MockSession.return_value
         instance.get.side_effect = lambda url, **kw: _http_response(200, _CMD_FORM, url=url)
         instance.post.side_effect = app.post
-        return CmdInjectionScanner(**scanner_kwargs).scan(target)
+        return CmdInjectionScanner(**{'active_probes': True, **scanner_kwargs}).scan(target)
 
     @staticmethod
     def _cmd_findings(result):
@@ -7532,7 +7552,7 @@ class CmdEvidenceHardeningTest(TestCase):
                 return _http_response(200, '<html>No forms</html>', url=url)
             return _http_response(403, '<html>Forbidden</html>', url=url)
         instance.get.side_effect = get_side
-        result = CmdInjectionScanner().scan('https://example.com?cmd=ping')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com?cmd=ping')
         self.assertEqual(self._cmd_findings(result), [])
         self.assertIn('Komut enjeksiyonu testi durduruldu: engelleme yanıtı', [f.title for f in result.findings])
 
@@ -7582,7 +7602,7 @@ class CmdEvidenceHardeningTest(TestCase):
         login = ('<html><form action="/login" method="post"><input name="user">'
                  '<input type="password" name="pw"></form></html>')
         instance.get.side_effect = lambda url, **kw: _http_response(200, login, url=url)
-        result = CmdInjectionScanner().scan('https://example.com')
+        result = CmdInjectionScanner(active_probes=True).scan('https://example.com')
         instance.post.assert_not_called()
         self.assertIn(NOT_ASSESSED_FORM_TITLE, [f.title for f in result.findings])
 
@@ -7950,3 +7970,330 @@ class SsrfPublicMessageTest(TestCase):
         for message in (PUBLIC_POLICY_MESSAGE, PUBLIC_RESOLUTION_MESSAGE,
                         PUBLIC_SCHEME_MESSAGE, PUBLIC_INVALID_URL_MESSAGE):
             self.assertNotRegex(message, r'\d+\.\d+\.\d+\.\d+|::|\{|%|Errno|getaddrinfo')
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R1/R2: aktif yoklama güvenliği — varsayılan taramada payload yok (form GET dahil,
+# URL parametresi, JSON, başlık), SQL zaman bazlı kapalı ve zaman aşımı kanıt değil,
+# stored XSS kapalı, XSS sınırları, CMD komut yürütmez, giriş noktaları açamaz.
+# ---------------------------------------------------------------------------
+
+from .scanners.probe_boundary import (
+    FORM_NOT_ASSESSED_TITLE, HEADERS_NOT_ASSESSED_TITLE, JSON_NOT_ASSESSED_TITLE,
+    URL_PARAMS_NOT_ASSESSED_TITLE,
+)
+import contextlib
+
+from .scanners.xss import BUDGET_EXHAUSTED_TITLE, STORED_NOT_EXECUTED_TITLE
+from .scanners import sql as sql_scanner_module
+
+_INJECTION_SCANNERS = (SqlInjectionScanner, XssScanner, CmdInjectionScanner, NoSqlInjectionScanner)
+_SQL_TIME_NOT_EXECUTED = 'Kör (zaman bazlı) SQL enjeksiyonu testi yürütülmedi'
+_CMD_TIME_NOT_EXECUTED = 'Kör (zaman bazlı) komut enjeksiyonu testi yürütülmedi'
+_SKIP_STATUSES = {FindingStatus.INFORMATIONAL}
+
+_BOUNDARY_PAGE = (
+    '<html><body>'
+    '<form action="/search" method="get"><input name="q"></form>'
+    '<form action="/comment" method="post"><textarea name="body"></textarea><input name="author"></form>'
+    '<form action="/login" method="post"><input name="u"><input type="password" name="p"></form>'
+    '</body></html>'
+)
+
+
+class DefaultActiveProbeBoundaryTest(_SafeHttpTestBase):
+    """Varsayılan taramada enjeksiyon scanner'ları yalnızca hedef sayfayı GET eder."""
+
+    _TARGET = _LAB + '/api/items?id=7&token=FakeProbeTok_1'
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP]})
+
+    def test_default_scans_send_only_the_initial_page_request(self):
+        for scanner_cls in _INJECTION_SCANNERS:
+            with self.subTest(scanner=scanner_cls.__name__):
+                transport = self._transport({self._TARGET: (200, _HTML, _BOUNDARY_PAGE)})
+                result = scanner_cls().scan(self._TARGET)
+                self.assertIsNone(result.error)
+                # Tek istek: hedef sayfa. Form (GET dahil), parametre, JSON, başlık yoklaması YOK
+                self.assertEqual(transport.requested, [('GET', self._TARGET)])
+
+    def test_skipped_surfaces_are_reported_and_never_secure(self):
+        expected = {
+            SqlInjectionScanner:   {URL_PARAMS_NOT_ASSESSED_TITLE, JSON_NOT_ASSESSED_TITLE, _SQL_TIME_NOT_EXECUTED},
+            NoSqlInjectionScanner: {URL_PARAMS_NOT_ASSESSED_TITLE},
+            CmdInjectionScanner:   {URL_PARAMS_NOT_ASSESSED_TITLE, _CMD_TIME_NOT_EXECUTED},
+            XssScanner:            {URL_PARAMS_NOT_ASSESSED_TITLE, HEADERS_NOT_ASSESSED_TITLE,
+                                    STORED_NOT_EXECUTED_TITLE},
+        }
+        for scanner_cls in _INJECTION_SCANNERS:
+            with self.subTest(scanner=scanner_cls.__name__):
+                self._transport({self._TARGET: (200, _HTML, _BOUNDARY_PAGE)})
+                result = scanner_cls().scan(self._TARGET)
+                titles = [f.title for f in result.findings]
+                self.assertTrue(expected[scanner_cls] <= set(titles), titles)
+                # İki sıradan form (GET + POST) NOT_ASSESSED; login formu kendi nedeniyle
+                forms = [f for f in result.findings if f.title == FORM_NOT_ASSESSED_TITLE]
+                self.assertEqual(sorted(f.affected_url for f in forms),
+                                 [_LAB + '/comment', _LAB + '/search'])
+                self.assertIn('yöntem: GET', next(f.evidence for f in forms if f.affected_url.endswith('/search')))
+                self.assertEqual(titles.count(NOT_ASSESSED_FORM_TITLE), 1)
+                skipped = [f for f in result.findings if f.title != 'forms_detected']
+                for finding in skipped:
+                    self.assertEqual(finding.severity, Severity.INFO)
+                    self.assertIn(finding.status, _SKIP_STATUSES)
+                    self.assertIsNone(finding.owasp)
+                    self.assertRegex(finding.evidence, r'^Sonuç: (NOT_ASSESSED|NOT_EXECUTED)')
+                self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+                # XSS: hiçbir şey yürütülmediği için "bulunamadı" iddiası da yok
+                self.assertNotIn('XSS zafiyeti bulunamadı', titles)
+                summary = summarize_findings(result.findings)
+                self.assertEqual(sum(summary['severity'][k] for k in ('critical', 'high', 'medium', 'low')), 0)
+                self.assertEqual(summary['secure'], 0)
+                # URL parametre değerleri kanıta girmez; affected_url dışarıya redakte çıkar
+                self.assertNotIn('FakeProbeTok_1', ' '.join(f.evidence for f in result.findings))
+                self.assertNotIn('FakeProbeTok_1', json.dumps([f.to_dict() for f in result.findings]))
+
+    def test_default_cmd_scan_executes_no_command_payload(self):
+        self._transport({self._TARGET: (200, _HTML, _BOUNDARY_PAGE)})
+        with patch.object(CmdInjectionScanner, '_test_output_based') as output, \
+                patch.object(CmdInjectionScanner, '_test_error_based') as error, \
+                patch.object(CmdInjectionScanner, '_test_time_based') as timed, \
+                patch.object(CmdInjectionScanner, '_test_url_params') as params:
+            CmdInjectionScanner().scan(self._TARGET)
+        for probe in (output, error, timed, params):
+            probe.assert_not_called()
+
+    def test_default_sql_scan_performs_no_timing_probe(self):
+        self._transport({self._TARGET: (200, _HTML, _BOUNDARY_PAGE)})
+        for scanner in (SqlInjectionScanner(), SqlInjectionScanner(active_probes=True)):
+            with self.subTest(active=scanner.active_probes), \
+                    patch.object(SqlInjectionScanner, '_test_time_based') as timed:
+                result = scanner.scan(self._TARGET)
+                timed.assert_not_called()
+                note = next(f for f in result.findings if f.title == _SQL_TIME_NOT_EXECUTED)
+                self.assertEqual(note.status, FindingStatus.INFORMATIONAL)
+
+    def test_stored_xss_submissions_are_disabled(self):
+        for scanner in (XssScanner(), XssScanner(active_probes=True)):
+            with self.subTest(active=scanner.active_probes), \
+                    patch.object(XssScanner, '_test_stored_field') as stored:
+                self._transport({self._TARGET: (200, _HTML, _BOUNDARY_PAGE)})
+                result = scanner.scan(self._TARGET)
+                stored.assert_not_called()
+                note = next(f for f in result.findings if f.title == STORED_NOT_EXECUTED_TITLE)
+                self.assertIn('Sonuç: NOT_EXECUTED', note.evidence)
+                self.assertEqual(note.status, FindingStatus.INFORMATIONAL)
+
+    def test_passive_dom_analysis_still_runs_by_default(self):
+        page = '<html><body><script>document.write(location.hash)</script></body></html>'
+        transport = self._transport({_LAB + '/': (200, _HTML, page)})
+        result = XssScanner().scan(_LAB + '/')
+        self.assertEqual(transport.requested, [('GET', _LAB + '/')])
+        self.assertTrue([f for f in result.findings if f.title.startswith('Potential DOM-based XSS')])
+
+
+class XssRequestLimitTest(_SafeHttpTestBase):
+    """Aktif (lab) XSS yoklaması: 3 form × 3 alan sınırı ve tarama başına istek bütçesi."""
+
+    @staticmethod
+    def _page(forms: int, fields: int) -> str:
+        body = ''.join(
+            f'<form action="/f{i}" method="get">'
+            + ''.join(f'<input name="x{j}">' for j in range(fields)) + '</form>'
+            for i in range(forms))
+        return f'<html><body>{body}</body></html>'
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP]})
+
+    def test_default_limits_are_explicit(self):
+        scanner = XssScanner()
+        self.assertEqual((scanner.max_forms, scanner.max_fields_per_form, scanner.max_requests), (3, 3, 100))
+        for kwargs in ({'max_forms': 0}, {'max_fields_per_form': -1}, {'max_requests': 0},
+                       {'max_requests': True}, {'max_requests': '50'}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                XssScanner(active_probes=True, **kwargs)
+
+    def test_form_and_field_limits_are_enforced(self):
+        transport = self._transport({_LAB + '/': (200, _HTML, self._page(forms=5, fields=5))})
+        XssScanner(active_probes=True).scan(_LAB + '/')
+        submitted = [u for _m, u in transport.requested if '/f' in u]
+        paths = {u.split('?')[0].rsplit('/', 1)[1] for u in submitted}
+        self.assertEqual(paths, {'f0', 'f1', 'f2'})                       # 4. ve 5. form gönderilmez
+        for path in paths:
+            self.assertLessEqual(len([u for u in submitted if f'/{path}?' in u]), 3)   # ≤3 alan
+
+    def test_request_budget_stops_all_further_probes(self):
+        transport = self._transport({_LAB + '/': (200, _HTML, self._page(forms=3, fields=3))})
+        result = XssScanner(active_probes=True, max_requests=5).scan(_LAB + '/')
+        self.assertEqual(len(transport.requested), 1 + 5)                  # ilk sayfa + bütçe
+        note = next(f for f in result.findings if f.title == BUDGET_EXHAUSTED_TITLE)
+        self.assertEqual(note.status, FindingStatus.INFORMATIONAL)
+        self.assertIn('Sonuç: NOT_ASSESSED', note.evidence)
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+
+@patch('Tarama.scanners.sql.time.time')
+@patch('Tarama.scanners.sql.requests.Session')
+class SqlTimingEvidenceTest(TestCase):
+    """R1 (lab modunda bile): zaman aşımı, ağ hatası veya sıradan yavaş uç nokta SQLi kurmaz."""
+
+    _PAGE = b'<html><form action="/q" method="post"><input name="search"></form></html>'
+    # Yalnızca zaman bazlı payload'lar (hata bazlı listedeki `WAITFOR DELAY '0:0:0'` sayılmaz)
+    _TIME_PAYLOADS = frozenset(payload for payload, _sleep, _db in sql_scanner_module._TIME_PAYLOADS)
+
+    def _scan(self, MockSession, mock_time, delay_for):
+        """delay_for(is_sleep_payload, call_index) → (gecikme sn, istisna|None)."""
+        clock = {'t': 0.0, 'sleep_calls': 0}
+        mock_time.side_effect = lambda: clock['t']
+        instance = MockSession.return_value
+        instance.get.return_value.content = self._PAGE
+
+        def post(url, data=None, **kwargs):
+            is_sleep = any(str(v) in self._TIME_PAYLOADS for v in (data or {}).values())
+            if is_sleep:
+                clock['sleep_calls'] += 1
+            delay, exc = delay_for(is_sleep, clock['sleep_calls'])
+            clock['t'] += delay
+            if exc is not None:
+                raise exc
+            response = MagicMock()
+            response.content = b'<html>OK</html>'
+            return response
+        instance.post.side_effect = post
+        scanner = SqlInjectionScanner(active_probes=True, time_based_probes=True)
+        return [f for f in scanner.scan('https://example.com').findings if 'Time-Based' in f.title]
+
+    def test_timeout_is_never_timing_evidence(self, MockSession, mock_time):
+        findings = self._scan(MockSession, mock_time,
+                              lambda sleep, n: (10.0, requests.Timeout('t')) if sleep else (0.1, None))
+        self.assertEqual(findings, [])
+
+    def test_network_failure_is_never_timing_evidence(self, MockSession, mock_time):
+        findings = self._scan(MockSession, mock_time,
+                              lambda sleep, n: (9.0, requests.ConnectionError('c')) if sleep else (0.1, None))
+        self.assertEqual(findings, [])
+
+    def test_ordinary_slow_endpoint_is_not_injection(self, MockSession, mock_time):
+        """Her yanıt (zararsız dahil) 5 sn: referans uç noktanın kendisi → bulgu yok."""
+        findings = self._scan(MockSession, mock_time, lambda sleep, n: (5.0, None))
+        self.assertEqual(findings, [])
+
+    def test_unreproduced_delay_followed_by_timeout_is_not_confirmed(self, MockSession, mock_time):
+        def delay(sleep, n):
+            if not sleep:
+                return 0.1, None
+            return (4.5, None) if n == 1 else (10.0, requests.Timeout('t'))
+        findings = self._scan(MockSession, mock_time, delay)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, FindingStatus.MANUAL_REVIEW)
+        self.assertIn('yanıt yok', findings[0].evidence)
+
+    def test_benign_reference_failure_skips_timing(self, MockSession, mock_time):
+        def delay(sleep, n):
+            return (4.5, None) if sleep else (10.0, requests.Timeout('t'))
+        self.assertEqual(self._scan(MockSession, mock_time, delay), [])
+
+    def test_reproducible_delay_still_confirmed_in_lab(self, MockSession, mock_time):
+        findings = self._scan(MockSession, mock_time, lambda sleep, n: (4.5, None) if sleep else (0.1, None))
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].status, FindingStatus.CONFIRMED)
+
+
+def _code_tokens_only(source: str) -> str:
+    """Yorum ve string/docstring token'ları çıkarılmış kaynak (yalnızca kod)."""
+    import tokenize
+    kept = [tok.string for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+            if tok.type not in (tokenize.COMMENT, tokenize.STRING, tokenize.FSTRING_START,
+                                tokenize.FSTRING_MIDDLE, tokenize.FSTRING_END)]
+    return ' '.join(kept)
+
+
+class ActiveProbeEntryPointTest(TestCase):
+    """Aktif / stored / zaman bazlı yoklamalar API alanı, form bayrağı, ayar veya ortam
+    değişkeniyle açılamaz; yalnızca kod (kontrollü lab / test) açar."""
+
+    _FLAGS = {
+        SqlInjectionScanner:   ('active_probes', 'time_based_probes'),
+        NoSqlInjectionScanner: ('active_probes',),
+        CmdInjectionScanner:   ('active_probes', 'time_based_probes'),
+        XssScanner:            ('active_probes', 'stored_probes'),
+    }
+
+    def test_defaults_are_off_and_flags_are_typed(self):
+        for scanner_cls, flags in self._FLAGS.items():
+            scanner = scanner_cls()
+            for flag in flags:
+                with self.subTest(scanner=scanner_cls.__name__, flag=flag):
+                    self.assertIs(getattr(scanner, flag), False)
+                    for value in ('true', 'True', 1, 'yes', None, {'on': True}):
+                        with self.assertRaises(TypeError):
+                            scanner_cls(**{flag: value})
+            for flag in flags[1:]:
+                with self.subTest(scanner=scanner_cls.__name__, dependent=flag), self.assertRaises(ValueError):
+                    scanner_cls(**{flag: True})                   # active_probes olmadan
+
+    def test_environment_variables_cannot_enable_probes(self):
+        env = {name: 'true' for name in ('LILITH_ACTIVE_PROBES', 'ACTIVE_PROBES', 'STORED_PROBES',
+                                         'TIME_BASED_PROBES', 'DJANGO_ACTIVE_PROBES', 'LILITH_LAB_MODE')}
+        with patch.dict(os.environ, env):
+            for scanner_cls, flags in self._FLAGS.items():
+                scanner = scanner_cls()
+                for flag in flags:
+                    self.assertIs(getattr(scanner, flag), False)
+
+    def test_orchestrator_constructs_injection_scanners_with_defaults(self):
+        from .services import orchestrator
+        names = ('HeaderScanner', 'PortScanner', 'SqlInjectionScanner', 'XssScanner', 'SslScanner',
+                 'DnsScanner', 'CmsScanner', 'AccessControlScanner', 'AuthScanner', 'IntegrityScanner',
+                 'ErrorDisclosureScanner', 'CmdInjectionScanner', 'NoSqlInjectionScanner')
+        mocks = {}
+        with contextlib.ExitStack() as stack:
+            for name in names:
+                mock_cls = stack.enter_context(patch.object(orchestrator, name))
+                mock_cls.return_value.scan.return_value = ScanResult(scanner=name, target='https://e.example/')
+                mocks[name] = mock_cls
+            orchestrator.run_full_scan('https://e.example/')
+        for name in ('SqlInjectionScanner', 'XssScanner', 'CmdInjectionScanner', 'NoSqlInjectionScanner'):
+            mocks[name].assert_called_once_with()
+
+    def test_public_api_fields_cannot_enable_probes(self):
+        flags = {'active_probes': 'true', 'stored_probes': 'True', 'time_based_probes': '1',
+                 'lab': 'true', 'mode': 'active'}
+        with _public_dns():
+            for path, cls_name in (('/Ana/check_sql_scan', 'SqlInjectionScanner'),
+                                   ('/Ana/check_xss_scan', 'XssScanner')):
+                with self.subTest(path=path), patch(f'Tarama.views.{cls_name}') as mock_cls:
+                    mock_cls.return_value.scan.return_value = ScanResult(scanner='x', target='https://example.com/')
+                    res = Client().post(path, {'url_param': 'https://example.com/', **flags})
+                    self.assertEqual(res.status_code, 200)
+                    mock_cls.assert_called_once_with()
+            with patch('Tarama.views.start_scan') as mock_start:
+                mock_start.return_value = ScanJob.objects.create(target='https://example.com/')
+                Client().post('/api/scan/', {'url_param': 'https://example.com/', **flags})
+                mock_start.assert_called_once_with('https://example.com/')
+
+    def test_production_code_never_enables_probes(self):
+        package = pathlib.Path(__file__).resolve().parent
+        project = package.parent / 'ZafiyetTaramasi'
+        enabling = _re.compile(r'(active_probes|stored_probes|time_based_probes)\s*=\s*True\b')
+        offenders = {}
+        for path in [*package.rglob('*.py'), *project.rglob('*.py')]:
+            if path.name == 'tests.py' or 'migrations' in path.parts:
+                continue
+            text = _code_tokens_only(path.read_text(encoding='utf-8'))
+            hits = [m.group(0) for m in enabling.finditer(text)]
+            if hits:
+                offenders[path.name] = hits
+        self.assertEqual(offenders, {})
+        for module in ('views.py', 'urls.py', 'services/orchestrator.py', 'services/scan_runner.py'):
+            text = (package / module).read_text(encoding='utf-8')
+            self.assertNotRegex(text, r'active_probes|stored_probes|time_based_probes', module)
+        self.assertNotRegex((project / 'settings.py').read_text(encoding='utf-8'),
+                            r'active_probes|stored_probes|time_based_probes|PROBE')
+        for path in (package / 'scanners').glob('*.py'):
+            self.assertNotRegex(path.read_text(encoding='utf-8'), r'os\.environ|getenv|django\.conf',
+                                path.name)

@@ -6,6 +6,9 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
+from .probe_boundary import (
+    default_skip_findings, not_executed_finding, require_flags, require_positive_int,
+)
 from .credential_guard import credential_form_reason, not_assessed_finding
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
@@ -214,6 +217,19 @@ _CSRF_NAMES = frozenset({
 _MAX_CRAWL_LINKS  = 5   # Ana sayfadan takip edilecek max link sayısı
 _MAX_STORED_CHECK = 6   # Stored marker için kontrol edilecek max sayfa
 
+# V1.1 R2: açık sınırlar (yalnızca active_probes=True iken anlamlı). Diğer enjeksiyon
+# scanner'larıyla aynı 3×3 form/alan sınırı + tarama başına aktif istek bütçesi.
+_DEFAULT_MAX_FORMS           = 3
+_DEFAULT_MAX_FIELDS_PER_FORM = 3
+_DEFAULT_MAX_REQUESTS        = 100
+
+BUDGET_EXHAUSTED_TITLE = "XSS istek sınırına ulaşıldı: kalan yüzey değerlendirilmedi"
+STORED_NOT_EXECUTED_TITLE = "Kalıcı (stored) XSS testi yürütülmedi"
+
+
+class _RequestBudgetExhausted(Exception):
+    """Tarama başına aktif XSS istek bütçesi doldu — sonraki tüm aktif yoklamalar durur."""
+
 
 def _is_csrf(name: str) -> bool:
     return any(c in name.lower() for c in _CSRF_NAMES)
@@ -319,9 +335,34 @@ def _extract_snippet(body: str, marker: str, width: int = 80) -> str:
 
 
 class XssScanner(Scanner):
-    def __init__(self, session: requests.Session | None = None, timeout: float = 10.0):
-        self._external_session = session
-        self.timeout = timeout
+    def __init__(self, session: requests.Session | None = None, timeout: float = 10.0,
+                 max_forms: int = _DEFAULT_MAX_FORMS,
+                 max_fields_per_form: int = _DEFAULT_MAX_FIELDS_PER_FORM,
+                 max_requests: int = _DEFAULT_MAX_REQUESTS, *,
+                 active_probes: bool = False, stored_probes: bool = False):
+        # V1.1 R2 (CLAUDE.md §5): varsayılan taramada HİÇBİR XSS payload'ı / probe'u gönderilmez
+        # (form — GET dahil —, URL parametresi, istek başlığı). Stored XSS (kalıcı uygulama
+        # durumuna test değeri yazar) ayrıca kapalıdır ve active_probes ister. Bayraklar yalnızca
+        # kodla (kontrollü lab / test) açılır — API alanı, ayar veya ortam değişkeni açamaz.
+        # DOM XSS statik analizi (getirilen sayfa üzerinde, ek istek yok) her zaman çalışır.
+        require_flags(active_probes, stored_probes=stored_probes)
+        for name, value in (("max_forms", max_forms), ("max_fields_per_form", max_fields_per_form),
+                            ("max_requests", max_requests)):
+            require_positive_int(name, value)
+        self._external_session   = session
+        self.timeout             = timeout
+        self.max_forms           = max_forms
+        self.max_fields_per_form = max_fields_per_form
+        self.max_requests        = max_requests
+        self.active_probes       = active_probes
+        self.stored_probes       = stored_probes
+        self._requests_left      = max_requests
+
+    def _spend(self) -> None:
+        """Her aktif istekten ÖNCE çağrılır; bütçe dolunca istek gönderilmez."""
+        if self._requests_left <= 0:
+            raise _RequestBudgetExhausted()
+        self._requests_left -= 1
 
     def _make_session(self) -> SafeSession:
         if self._external_session:
@@ -362,6 +403,7 @@ class XssScanner(Scanner):
 
     def _submit(self, session: requests.Session, url: str,
                 method: str, data: dict) -> requests.Response | None:
+        self._spend()
         try:
             if method == "post":
                 return session.post(url, data=data, timeout=self.timeout)
@@ -433,6 +475,7 @@ class XssScanner(Scanner):
             probe       = _generate_probe()
             probe_params = {k: (probe if k == param_name else v) for k, v in flat.items()}
             probe_url   = urlunparse(parsed._replace(query=urlencode(probe_params)))
+            self._spend()
             try:
                 probe_res = session.get(probe_url, timeout=self.timeout)
             except requests.RequestException:
@@ -446,6 +489,7 @@ class XssScanner(Scanner):
             for payload in payloads:
                 inj     = {k: (payload if k == param_name else v) for k, v in flat.items()}
                 test_url = urlunparse(parsed._replace(query=urlencode(inj)))
+                self._spend()
                 try:
                     res = session.get(test_url, timeout=self.timeout)
                     if payload in res.text:
@@ -479,6 +523,7 @@ class XssScanner(Scanner):
                       result: ScanResult) -> None:
         for header_name in _REFLECTIVE_HEADERS:
             probe = _generate_probe()
+            self._spend()
             try:
                 probe_res = session.get(url, timeout=self.timeout,
                                         headers={header_name: probe})
@@ -490,6 +535,7 @@ class XssScanner(Scanner):
             context  = _detect_context(probe, probe_res.text)
             payloads = _CONTEXT_PAYLOADS.get(context, _GENERIC_PAYLOADS)
             for payload in payloads[:5]:
+                self._spend()
                 try:
                     res = session.get(url, timeout=self.timeout,
                                       headers={header_name: payload})
@@ -544,6 +590,7 @@ class XssScanner(Scanner):
         stored_page: str | None = None
         stored_body: str        = ""
         for page_url in candidates[:_MAX_STORED_CHECK]:
+            self._spend()
             try:
                 check_res = session.get(page_url, timeout=self.timeout)
                 if marker in check_res.text:
@@ -565,6 +612,7 @@ class XssScanner(Scanner):
                                    self._build_data(form, field_name, payload))
             if not pay_res:
                 continue
+            self._spend()
             try:
                 verify_res = session.get(stored_page, timeout=self.timeout)
                 if payload in verify_res.text:
@@ -698,22 +746,55 @@ class XssScanner(Scanner):
             response, base_domain, target
         )[:_MAX_CRAWL_LINKS]
 
+        # Pasif: getirilen sayfa üzerinde statik DOM analizi (ek istek yok)
         self._check_dom_xss(response, target, result)
-        self._test_headers(target, session, result)
-        self._test_url_params(target, session, result)
 
-        for form in forms:
-            action_url = urljoin(target, form.get("action") or target)
-            method     = form.get("method", "get").lower()
-            # Kimlik bilgisi işleyen formlara (reflected + stored) payload gönderilmez (P0-4.1)
-            reason = credential_form_reason(form, action_url)
-            if reason:
-                result.findings.append(not_assessed_finding(action_url, reason))
-                continue
-            for field_name, _ in self._injectable_fields(form):
-                self._test_field(action_url, method, form, field_name, session, result)
-                self._test_stored_field(action_url, method, form, field_name,
-                                        session, result, crawl_pages)
+        if not self.active_probes:
+            # Varsayılan sınır (R2): payload/probe YOK; atlanan yüzeyler NOT_ASSESSED. Hiçbir
+            # şey yürütülmediği için "XSS bulunamadı" iddiası da üretilmez.
+            skipped, in_scope = default_skip_findings(
+                target=target, forms=forms, max_forms=self.max_forms, technique="XSS", headers=True)
+            result.findings.extend(skipped)
+            if in_scope:
+                result.findings.append(self._stored_not_executed(target, f"Kapsamdaki form: {in_scope}"))
+            return result
+
+        self._requests_left = self.max_requests
+        stored_skipped = 0
+        try:
+            self._test_headers(target, session, result)
+            self._test_url_params(target, session, result)
+
+            for form in forms[:self.max_forms]:
+                action_url = urljoin(target, form.get("action") or target)
+                method     = form.get("method", "get").lower()
+                # Kimlik bilgisi işleyen formlara (reflected + stored) payload gönderilmez (P0-4.1)
+                reason = credential_form_reason(form, action_url)
+                if reason:
+                    result.findings.append(not_assessed_finding(action_url, reason))
+                    continue
+                for field_name, _ in self._injectable_fields(form)[:self.max_fields_per_form]:
+                    self._test_field(action_url, method, form, field_name, session, result)
+                    if self.stored_probes:
+                        self._test_stored_field(action_url, method, form, field_name,
+                                                session, result, crawl_pages)
+                    else:
+                        stored_skipped += 1
+        except _RequestBudgetExhausted:
+            result.findings.append(Finding(
+                severity=Severity.INFO,
+                title=BUDGET_EXHAUSTED_TITLE,
+                evidence=f"Sonuç: NOT_ASSESSED — tarama başına aktif XSS istek sınırı ({self.max_requests}) "
+                         f"doldu | sonraki XSS yoklamaları gönderilmedi",
+                confidence=Confidence.HIGH,
+                status=FindingStatus.INFORMATIONAL,
+                description="The per-scan active request limit for XSS probing was reached, so the remaining "
+                            "forms, fields and parameters were not probed. This is not a SECURE result.",
+                affected_url=target,
+            ))
+
+        if stored_skipped:
+            result.findings.append(self._stored_not_executed(target, f"Atlanan alan: {stored_skipped}"))
 
         if not any(f.title.startswith("XSS") or f.title.startswith("DOM")
                    for f in result.findings):
@@ -723,3 +804,13 @@ class XssScanner(Scanner):
             ))
 
         return result
+
+    @staticmethod
+    def _stored_not_executed(target: str, detail: str) -> Finding:
+        return not_executed_finding(
+            STORED_NOT_EXECUTED_TITLE, target,
+            f"kalıcı uygulama durumuna test değeri yazılmaz; stored yoklamaları varsayılan olarak kapalı | {detail}",
+            "Stored-XSS probing submits markers and payloads that the application persists (comments, "
+            "profiles, messages) and that real users may later view, so it is disabled in default scans. "
+            "Stored XSS was not assessed; this is not a SECURE result.",
+        )
