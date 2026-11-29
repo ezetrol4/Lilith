@@ -7585,3 +7585,368 @@ class CmdEvidenceHardeningTest(TestCase):
         result = CmdInjectionScanner().scan('https://example.com')
         instance.post.assert_not_called()
         self.assertIn(NOT_ASSESSED_FORM_TITLE, [f.title for f in result.findings])
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R5: güvenli Django varsayılanları (DEBUG, Host, SECRET_KEY, proxy başlıkları,
+# CSRF, CORS) ve DNS rebinding — yalnızca mock'lu Django istekleri, gerçek ağ/DNS yok.
+# ---------------------------------------------------------------------------
+
+import importlib.util
+import os
+from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
+from django.test import RequestFactory, override_settings
+
+from ZafiyetTaramasi.security_defaults import (
+    DEFAULT_ALLOWED_HOSTS, KNOWN_PLACEHOLDER_SECRET_KEYS, SECRET_KEY_EPHEMERAL,
+    SECRET_KEY_FROM_ENV, SECRET_KEY_PLACEHOLDER_IGNORED, allowed_hosts_from_env,
+    debug_from_env, secret_key_from_env,
+)
+from .checks import secret_key_placeholder_check
+
+_SETTINGS_PATH = Path(__file__).resolve().parent.parent / 'ZafiyetTaramasi' / 'settings.py'
+
+
+def _load_settings(env: dict | None = None):
+    """settings.py'yi izole bir modül olarak yükler: DJANGO_* ortam değişkenleri temizlenir,
+    yerel .env OKUNMAZ (load_dotenv no-op) — geliştiricinin .env'inden bağımsız sonuç."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith('DJANGO_')}
+    clean.update(env or {})
+    spec = importlib.util.spec_from_file_location('_lilith_settings_probe', _SETTINGS_PATH)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, clean, clear=True), patch('dotenv.load_dotenv', return_value=False):
+        spec.loader.exec_module(module)
+    return module
+
+
+class SecureDefaultSettingsTest(TestCase):
+    """Ortam değişkenleri yokken güvenli varsayılanlar; geliştirme yalnızca açık opt-in."""
+
+    def test_secure_defaults_when_environment_is_absent(self):
+        s = _load_settings()
+        self.assertIs(s.DEBUG, False)
+        self.assertEqual(s.ALLOWED_HOSTS, ['localhost', '127.0.0.1', '[::1]'])
+        self.assertNotIn('*', s.ALLOWED_HOSTS)
+        self.assertEqual(s.LILITH_SECRET_KEY_SOURCE, SECRET_KEY_EPHEMERAL)
+        self.assertGreaterEqual(len(s.SECRET_KEY), 50)
+        self.assertNotIn(s.SECRET_KEY, KNOWN_PLACEHOLDER_SECRET_KEYS)
+        self.assertFalse(s.SECRET_KEY.startswith('django-insecure-'))
+        # Proxy başlıklarına güvenilmez
+        self.assertIs(s.USE_X_FORWARDED_HOST, False)
+        self.assertIs(s.USE_X_FORWARDED_PORT, False)
+        self.assertIsNone(s.SECURE_PROXY_SSL_HEADER)
+        # CSRF korunur; CORS katmanı yok
+        self.assertIn('django.middleware.csrf.CsrfViewMiddleware', s.MIDDLEWARE)
+        self.assertFalse(any('cors' in m.lower() for m in s.MIDDLEWARE + s.INSTALLED_APPS))
+
+    def test_ephemeral_secret_key_is_not_constant(self):
+        self.assertNotEqual(_load_settings().SECRET_KEY, _load_settings().SECRET_KEY)
+
+    def test_debug_requires_explicit_opt_in(self):
+        for raw in (None, '', 'False', 'false', '0', '1', 'yes', 'on', 'debug'):
+            with self.subTest(raw=raw):
+                self.assertIs(debug_from_env(raw), False)
+        for raw in ('True', 'true', ' TRUE '):
+            with self.subTest(raw=raw):
+                self.assertIs(debug_from_env(raw), True)
+
+    def test_debug_opt_in_does_not_relax_host_validation(self):
+        s = _load_settings({'DJANGO_DEBUG': 'True'})
+        self.assertIs(s.DEBUG, True)
+        self.assertEqual(s.ALLOWED_HOSTS, list(DEFAULT_ALLOWED_HOSTS))
+
+    def test_wildcard_allowed_hosts_are_rejected(self):
+        for raw in ('*', 'localhost,*', '.example.com', '*.example.com', 'localhost, .evil.example'):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ImproperlyConfigured):
+                    allowed_hosts_from_env(raw)
+        with self.assertRaises(ImproperlyConfigured):
+            _load_settings({'DJANGO_ALLOWED_HOSTS': '*'})
+
+    def test_explicit_allowed_hosts_are_used_as_listed(self):
+        self.assertEqual(allowed_hosts_from_env(' lilith.lab , 127.0.0.1 ,, '), ['lilith.lab', '127.0.0.1'])
+        for raw in (None, '', ' , '):
+            with self.subTest(raw=raw):
+                self.assertEqual(allowed_hosts_from_env(raw), list(DEFAULT_ALLOWED_HOSTS))
+
+    def test_explicit_secret_key_is_used(self):
+        key = 'x' * 20 + 'ExplicitTestKey' + 'y' * 20
+        self.assertEqual(secret_key_from_env(key), (key, SECRET_KEY_FROM_ENV))
+        s = _load_settings({'DJANGO_SECRET_KEY': key})
+        self.assertEqual((s.SECRET_KEY, s.LILITH_SECRET_KEY_SOURCE), (key, SECRET_KEY_FROM_ENV))
+
+    def test_published_placeholder_secret_key_is_never_used(self):
+        for placeholder in KNOWN_PLACEHOLDER_SECRET_KEYS:
+            with self.subTest(placeholder=placeholder):
+                s = _load_settings({'DJANGO_SECRET_KEY': placeholder})
+                self.assertNotEqual(s.SECRET_KEY, placeholder)
+                self.assertGreaterEqual(len(s.SECRET_KEY), 50)
+                self.assertEqual(s.LILITH_SECRET_KEY_SOURCE, SECRET_KEY_PLACEHOLDER_IGNORED)
+
+    def test_placeholder_secret_key_produces_visible_system_check_warning(self):
+        with override_settings(LILITH_SECRET_KEY_SOURCE=SECRET_KEY_PLACEHOLDER_IGNORED):
+            warnings = secret_key_placeholder_check(None)
+        self.assertEqual([w.id for w in warnings], ['lilith.W001'])
+        for source in (SECRET_KEY_FROM_ENV, SECRET_KEY_EPHEMERAL):
+            with self.subTest(source=source), override_settings(LILITH_SECRET_KEY_SOURCE=source):
+                self.assertEqual(secret_key_placeholder_check(None), [])
+
+
+@override_settings(DEBUG=False, ALLOWED_HOSTS=list(DEFAULT_ALLOWED_HOSTS))
+class HostHeaderAndRebindingTest(TestCase):
+    """Audit R5: DNS rebinding ile gelen saldırgan Host başlığı tarama sonuçlarına erişemez,
+    tarama başlatamaz; normal localhost erişimi çalışır."""
+
+    _ATTACKER_HOSTS = ('attacker.example', 'attacker.example:8000', 'localhost.attacker.example',
+                       '127.0.0.1.nip.io', 'evil.localhost', '127.0.0.2', '0.0.0.0:8000')
+    _LOOPBACK_HOSTS = ('localhost', 'localhost:8000', '127.0.0.1', '127.0.0.1:8000', '[::1]:8000')
+
+    def setUp(self):
+        self.job = ScanJob.objects.create(target='https://example.com/', status='DONE')
+        ScanFinding.objects.create(job=self.job, scanner='sql', severity='HIGH', title='Gizli bulgu',
+                                   status='POTENTIAL')
+
+    def _requests(self, client):
+        return (
+            client.get('/api/scan/history/'),
+            client.get(f'/api/scan/{self.job.id}/'),
+            client.get('/index'),
+            client.get('/Ana/', {'scan_id': self.job.id}),
+            client.post('/api/scan/', {'url_param': 'https://example.com/'}),
+        )
+
+    @patch('Tarama.views.start_scan')
+    def test_untrusted_host_header_is_rejected(self, mock_start_scan):
+        for host in self._ATTACKER_HOSTS:
+            with self.subTest(host=host), self.assertLogs('django.security.DisallowedHost', 'ERROR'):
+                for res in self._requests(Client(HTTP_HOST=host)):
+                    self.assertEqual(res.status_code, 400)
+                    self.assertNotIn(b'Gizli bulgu', res.content)
+                    self.assertNotIn(b'example.com', res.content)
+        mock_start_scan.assert_not_called()
+
+    def test_loopback_hosts_are_accepted(self):
+        for host in self._LOOPBACK_HOSTS:
+            with self.subTest(host=host):
+                client = Client(HTTP_HOST=host)
+                history = client.get('/api/scan/history/')
+                self.assertEqual(history.status_code, 200)
+                self.assertEqual(history.json()['scans'][0]['job_id'], self.job.id)
+                self.assertEqual(client.get(f'/api/scan/{self.job.id}/').status_code, 200)
+                self.assertEqual(client.get('/index').status_code, 200)
+
+    def test_forwarded_host_headers_are_not_trusted(self):
+        # Saldırgan Host + "güvenilir" görünen X-Forwarded-Host → yine reddedilir
+        with self.assertLogs('django.security.DisallowedHost', 'ERROR'):
+            res = Client(HTTP_HOST='attacker.example', HTTP_X_FORWARDED_HOST='localhost',
+                         HTTP_X_FORWARDED_PORT='8000').get('/api/scan/history/')
+        self.assertEqual(res.status_code, 400)
+
+        # Geçerli Host + saldırgan X-Forwarded-Host/-Proto → yok sayılır
+        request = RequestFactory().get('/api/scan/history/', HTTP_HOST='localhost:8000',
+                                       HTTP_X_FORWARDED_HOST='attacker.example',
+                                       HTTP_X_FORWARDED_PROTO='https')
+        self.assertEqual(request.get_host(), 'localhost:8000')
+        self.assertFalse(request.is_secure())
+        self.assertEqual(Client(HTTP_HOST='localhost', HTTP_X_FORWARDED_HOST='attacker.example')
+                         .get('/api/scan/history/').status_code, 200)
+
+    def test_no_permissive_cors_headers_on_scan_results(self):
+        client = Client(HTTP_HOST='localhost', HTTP_ORIGIN='http://attacker.example')
+        responses = (
+            client.get('/api/scan/history/'),
+            client.get(f'/api/scan/{self.job.id}/'),
+            client.options('/api/scan/', HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST'),
+        )
+        for res in responses:
+            for header in ('Access-Control-Allow-Origin', 'Access-Control-Allow-Credentials',
+                           'Access-Control-Allow-Methods', 'Access-Control-Allow-Headers'):
+                self.assertNotIn(header, res.headers)
+
+
+@override_settings(DEBUG=False, ALLOWED_HOSTS=list(DEFAULT_ALLOWED_HOSTS))
+class CsrfProtectionPreservedTest(TestCase):
+    """CSRF koruması (token + Origin doğrulaması) tarama başlatma uçlarında etkin kalır."""
+
+    _ENDPOINTS = ('/api/scan/', '/Ana/check_headers', '/Ana/scan_test',
+                  '/Ana/check_sql_scan', '/Ana/check_xss_scan')
+
+    def _client_with_token(self, **extra):
+        client = Client(enforce_csrf_checks=True, HTTP_HOST='localhost', **extra)
+        client.get('/index')                                   # ensure_csrf_cookie
+        return client, client.cookies['csrftoken'].value
+
+    @patch('Tarama.views.start_scan')
+    def test_post_without_csrf_token_is_rejected(self, mock_start_scan):
+        client = Client(enforce_csrf_checks=True, HTTP_HOST='localhost')
+        for path in self._ENDPOINTS:
+            with self.subTest(path=path), self.assertLogs('django.security.csrf', 'WARNING'):
+                res = client.post(path, {'url_param': 'https://example.com/'})
+            self.assertEqual(res.status_code, 403)
+        mock_start_scan.assert_not_called()
+        self.assertFalse(ScanJob.objects.exists())
+
+    @patch('Tarama.services.scan_runner.threading.Thread')
+    def test_post_with_valid_token_and_same_origin_is_accepted(self, MockThread):
+        client, token = self._client_with_token(HTTP_ORIGIN='http://localhost')
+        with _public_dns():
+            res = client.post('/api/scan/', {'url_param': 'https://example.com/'}, HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(res.status_code, 201)
+        MockThread.assert_called_once()
+
+    @patch('Tarama.views.start_scan')
+    def test_valid_token_from_cross_origin_is_rejected(self, mock_start_scan):
+        client, token = self._client_with_token(HTTP_ORIGIN='http://attacker.example')
+        with self.assertLogs('django.security.csrf', 'WARNING'):
+            res = client.post('/api/scan/', {'url_param': 'https://example.com/'}, HTTP_X_CSRFTOKEN=token)
+        self.assertEqual(res.status_code, 403)
+        mock_start_scan.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R6: SSRF reddi herkese açık mesajlarında iç IP, DNS ayrıntısı, kimlik bilgili URL
+# veya istisna metni yok; zorlama mantığı değişmedi.
+# ---------------------------------------------------------------------------
+
+from .services.ssrf_guard import (
+    PUBLIC_INVALID_URL_MESSAGE, PUBLIC_POLICY_MESSAGE, PUBLIC_RESOLUTION_MESSAGE,
+    PUBLIC_SCHEME_MESSAGE, HostResolutionError,
+)
+
+_PUBLIC_TARGET_ENDPOINTS = ('/api/scan/', '/Ana/check_headers', '/Ana/scan_test',
+                            '/Ana/check_sql_scan', '/Ana/check_xss_scan')
+
+
+def _resolves_to(*ips: str):
+    """getaddrinfo yerine: her host'u verilen adreslere çözer (gerçek DNS yok)."""
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [((socket.AF_INET6 if ':' in ip else socket.AF_INET), socket.SOCK_STREAM,
+                 socket.IPPROTO_TCP, '', (ip, port or 0)) for ip in ips]
+    return patch('socket.getaddrinfo', side_effect=fake_getaddrinfo)
+
+
+class SsrfPublicMessageTest(TestCase):
+
+    _INTERNAL_IPS = ('10.20.30.40', '192.168.77.5', '169.254.169.254', '100.64.1.2',
+                     'fd00::1234', '64:ff9b::a14:1e28')
+
+    def _post(self, path, url):
+        with patch('Tarama.views.start_scan') as mock_start_scan:
+            res = Client().post(path, {'url_param': url})
+        mock_start_scan.assert_not_called()
+        self.assertEqual(res.status_code, 400)
+        return res
+
+    def test_resolved_internal_address_is_not_disclosed(self):
+        for ip in self._INTERNAL_IPS:
+            for path in _PUBLIC_TARGET_ENDPOINTS:
+                with self.subTest(ip=ip, path=path), _resolves_to(ip), \
+                        self.assertLogs('Tarama.views', 'INFO') as logs:
+                    res = self._post(path, 'https://intranet.example/')
+                    self.assertEqual(res.json()['error'], PUBLIC_RESOLUTION_MESSAGE)
+                    self.assertNotIn(ip, res.content.decode())
+                    self.assertNotIn('intranet', res.content.decode())
+                    # Tanı yalnızca sunucu logunda — hedef URL loga da yazılmaz
+                    self.assertIn(ip, '\n'.join(logs.output))
+                    self.assertNotIn('intranet.example', '\n'.join(logs.output))
+
+    def test_mixed_public_and_internal_records_are_not_disclosed(self):
+        with _resolves_to('93.184.216.34', '10.9.9.9'), self.assertLogs('Tarama.views', 'INFO'):
+            res = self._post('/api/scan/', 'https://mixed.example/')
+        self.assertEqual(res.json()['error'], PUBLIC_RESOLUTION_MESSAGE)
+        self.assertNotIn('10.9.9.9', res.content.decode())
+        self.assertNotIn('93.184.216.34', res.content.decode())
+
+    def test_resolution_failure_is_indistinguishable_from_internal_resolution(self):
+        """API iç DNS kâhini değildir: 'çözümlenemedi' ile 'iç adrese çözümlendi' aynı yanıt."""
+        gai = socket.gaierror(socket.EAI_NONAME, '[Errno 11001] getaddrinfo failed for secret-dns-detail')
+        with patch('socket.getaddrinfo', side_effect=gai), self.assertLogs('Tarama.views', 'INFO'):
+            missing = self._post('/api/scan/', 'https://does-not-exist.corp.example/')
+        with _resolves_to('10.1.2.3'), self.assertLogs('Tarama.views', 'INFO'):
+            internal = self._post('/api/scan/', 'https://exists.corp.example/')
+        with patch('socket.getaddrinfo', return_value=[]), self.assertLogs('Tarama.views', 'INFO'):
+            empty = self._post('/api/scan/', 'https://empty.corp.example/')
+        self.assertEqual(missing.json(), internal.json())
+        self.assertEqual(missing.json(), empty.json())
+        for text in ('getaddrinfo', 'Errno', 'secret-dns-detail', 'corp.example', '10.1.2.3'):
+            self.assertNotIn(text, missing.content.decode() + internal.content.decode())
+
+    def test_credential_bearing_targets_are_not_reflected(self):
+        cases = (
+            ('https://admin:FakeSsrfPw_9@intranet.example/?token=FakeSsrfTok_9', PUBLIC_RESOLUTION_MESSAGE, '10.0.0.8'),
+            ('http://admin:FakeLitPw_8@10.0.0.5/?api_key=FakeLitKey_8', PUBLIC_POLICY_MESSAGE, None),
+            ('http://admin:FakeLoPw_7@localhost:8000/', PUBLIC_POLICY_MESSAGE, None),
+            ('ftp://admin:FakeFtpPw_6@files.example/x', PUBLIC_SCHEME_MESSAGE, None),
+            ('gopher://FakeGopherTok_5@files.example/', PUBLIC_SCHEME_MESSAGE, None),
+        )
+        for url, expected, resolved in cases:
+            with self.subTest(url=url), _resolves_to(resolved or '93.184.216.34'), \
+                    self.assertLogs('Tarama.views', 'INFO') as logs:
+                res = self._post('/api/scan/', url)
+                body = res.content.decode()
+                self.assertEqual(res.json()['error'], expected)
+                for secret in ('FakeSsrfPw_9', 'FakeSsrfTok_9', 'FakeLitPw_8', 'FakeLitKey_8',
+                               'FakeLoPw_7', 'FakeFtpPw_6', 'FakeGopherTok_5', 'admin'):
+                    self.assertNotIn(secret, body)
+                    self.assertNotIn(secret, '\n'.join(logs.output))   # log: tanı var, kimlik bilgisi yok
+                self.assertNotIn('10.0.0.5', body)                       # kullanıcının IP literal'i de yansıtılmaz
+        self.assertFalse(ScanJob.objects.exists())
+
+    def test_explicit_scheme_is_not_rewritten_into_https_host(self):
+        """Regresyon (R6): `ftp://u:p@h/` eskiden `https://ftp://u:p@h/` olarak KABUL ediliyor,
+        şema reddi çalışmıyor ve parola redakte edilmeden ScanJob.target'a yazılıyordu."""
+        for url in ('ftp://admin:FakeNormPw_4@files.example/x', 'file:///etc/passwd',
+                    'gopher://files.example:70/_x', 'dict://files.example:11211/'):
+            with self.subTest(url=url), _public_dns(), self.assertLogs('Tarama.views', 'INFO'):
+                res = self._post('/api/scan/', url)
+                self.assertEqual(res.json()['error'], PUBLIC_SCHEME_MESSAGE)
+                self.assertNotIn('FakeNormPw_4', res.content.decode())
+        self.assertFalse(ScanJob.objects.exists())
+
+        # Şemasız ve büyük harfli http(s) girdisi önceki gibi kabul edilir
+        from .views import _normalize_url
+        self.assertEqual(_normalize_url(' example.com/path '), 'https://example.com/path')
+        self.assertEqual(_normalize_url('example.com:8443'), 'https://example.com:8443')
+        self.assertEqual(_normalize_url('HTTPS://Example.com/'), 'HTTPS://Example.com/')
+        with patch('Tarama.services.scan_runner.threading.Thread'), _public_dns():
+            for url in ('example.com', 'HTTP://example.com/', 'https://example.com/'):
+                with self.subTest(url=url):
+                    self.assertEqual(Client().post('/api/scan/', {'url_param': url}).status_code, 201)
+
+    def test_malformed_url_returns_safe_400_not_500(self):
+        cases = (('http://[::1', None),
+                 ('http://[fe80::1%25eth0', None),
+                 ('https://' + 'a' * 70 + '.example/', UnicodeError('label too long secret-x')))
+        for url, side_effect in cases:
+            with self.subTest(url=url), \
+                    patch('socket.getaddrinfo', side_effect=side_effect or NetworkAccessAttempted('dns')), \
+                    self.assertLogs('Tarama.views', 'INFO'):
+                res = self._post('/api/scan/', url)
+            self.assertEqual(res.json()['error'], PUBLIC_INVALID_URL_MESSAGE)
+            self.assertNotIn('secret-x', res.content.decode())
+            self.assertNotIn('Traceback', res.content.decode())
+
+    def test_enforcement_and_diagnostics_are_unchanged(self):
+        """Zorlama aynı: engelli adres yine SSRFError; tanı mesajı (log) IP'yi korur; giden
+        katman sabit mesajını korur."""
+        with _resolves_to('10.20.30.40'):
+            with self.assertRaises(SSRFError) as ctx:
+                validate_url('https://intranet.example/')
+        self.assertIn('10.20.30.40', str(ctx.exception))
+        self.assertEqual(ctx.exception.public_message, PUBLIC_RESOLUTION_MESSAGE)
+        self.assertEqual(SSRFError('x').public_message, PUBLIC_POLICY_MESSAGE)
+        self.assertEqual(HostResolutionError('x').public_message, PUBLIC_RESOLUTION_MESSAGE)
+
+        from .services.safe_http import OUTBOUND_BLOCKED_MESSAGE, OutboundRequestBlocked, safe_session
+        with _resolves_to('10.20.30.40'), self.assertLogs('Tarama.services.safe_http', 'WARNING'):
+            with self.assertRaises(OutboundRequestBlocked) as blocked:
+                safe_session().get('https://intranet.example/', timeout=1)
+        self.assertEqual(str(blocked.exception), OUTBOUND_BLOCKED_MESSAGE)
+        self.assertNotIn('10.20.30.40', str(blocked.exception))
+
+    def test_public_messages_contain_no_dynamic_content(self):
+        for message in (PUBLIC_POLICY_MESSAGE, PUBLIC_RESOLUTION_MESSAGE,
+                        PUBLIC_SCHEME_MESSAGE, PUBLIC_INVALID_URL_MESSAGE):
+            self.assertNotRegex(message, r'\d+\.\d+\.\d+\.\d+|::|\{|%|Errno|getaddrinfo')

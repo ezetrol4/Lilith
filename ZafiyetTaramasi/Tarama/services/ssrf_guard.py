@@ -24,14 +24,42 @@ _NAT64_PREFIX = ipaddress.ip_network('64:ff9b::/96')
 _BLOCKED_HOSTS = {'localhost', 'localhost.localdomain', 'metadata.google.internal'}
 
 
+# --- Herkese açık (API/arayüz) mesajlar (V1.1 R6) ---
+# str(SSRFError) tanı amaçlıdır (çözümlenen IP, resolver hata metni içerebilir) ve
+# YALNIZCA sunucu loguna yazılır. API'ye yalnızca `public_message` döner. Kullanıcının
+# kendi girdisinden türeyen kararlar (şema, eksik host, IP literal, localhost) belirli
+# mesaj alabilir; DNS çözümlemesine bağlı TÜM sonuçlar (çözümlenemedi / engelli adrese
+# çözümlendi / geçersiz adres yanıtı) aynı mesajı alır — API iç DNS'i (bir host'un var
+# olup olmadığı, hangi IP'ye çözüldüğü) sorgulamak için kâhin olarak kullanılamaz.
+PUBLIC_POLICY_MESSAGE = (
+    "Hedef, güvenlik politikası nedeniyle reddedildi: yerel, özel, ayrılmış ve bulut "
+    "metadata adresleri taranamaz."
+)
+PUBLIC_RESOLUTION_MESSAGE = (
+    "Hedef reddedildi: host çözümlenemedi veya güvenlik politikasının izin vermediği bir "
+    "adrese çözümleniyor."
+)
+PUBLIC_SCHEME_MESSAGE = "Desteklenmeyen protokol. Sadece http ve https kabul edilir."
+PUBLIC_INVALID_URL_MESSAGE = "Geçersiz URL."
+
+
 class SSRFError(ValueError):
-    pass
+    """str() tanı mesajıdır (yalnızca sunucu logu); `public_message` sabit, güvenli mesaj."""
+
+    public_message = PUBLIC_POLICY_MESSAGE
+
+    def __init__(self, message: str = "", *, public_message: str | None = None):
+        super().__init__(message)
+        if public_message is not None:
+            self.public_message = public_message
 
 
 class HostResolutionError(SSRFError):
     """Host çözümlenemedi — politika ihlali değil, DNS hatası. validate_url için hâlâ
     bir SSRFError'dır (API davranışı aynı); giden bağlantı katmanları bunu normal bir
     bağlantı hatası olarak ele alır, 'engellendi' olarak değil."""
+
+    public_message = PUBLIC_RESOLUTION_MESSAGE
 
 
 def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
@@ -86,11 +114,12 @@ def check_url_target(url: str) -> str:
     parsed = urlparse(url)
 
     if parsed.scheme not in ('http', 'https'):
-        raise SSRFError(f"Desteklenmeyen protokol: '{parsed.scheme}'. Sadece http ve https kabul edilir.")
+        raise SSRFError(f"Desteklenmeyen protokol: '{parsed.scheme}'. Sadece http ve https kabul edilir.",
+                        public_message=PUBLIC_SCHEME_MESSAGE)
 
     host = parsed.hostname
     if not host:
-        raise SSRFError("Geçersiz URL: host bulunamadı.")
+        raise SSRFError("Geçersiz URL: host bulunamadı.", public_message=PUBLIC_INVALID_URL_MESSAGE)
 
     host = host.lower().rstrip('.')
     if host in _BLOCKED_HOSTS:
@@ -118,9 +147,11 @@ def resolve_and_validate_host(host: str) -> list[str]:
     for _family, _type, _proto, _canonname, sockaddr in infos:
         ip = _parse_ip_literal(sockaddr[0])
         if ip is None:
-            raise SSRFError("Geçersiz adres yanıtı reddedildi.")
+            raise SSRFError("Geçersiz adres yanıtı reddedildi.", public_message=PUBLIC_RESOLUTION_MESSAGE)
         if is_blocked_ip(ip):
-            raise SSRFError(f"Özel/dahili IP adreslerine erişim engellendi ({ip}).")
+            # Çözümlenen IP yalnızca tanı mesajında (sunucu logu); API'ye tekdüze mesaj
+            raise SSRFError(f"Özel/dahili IP adreslerine erişim engellendi ({ip}).",
+                            public_message=PUBLIC_RESOLUTION_MESSAGE)
         if str(ip) not in addresses:
             addresses.append(str(ip))
 

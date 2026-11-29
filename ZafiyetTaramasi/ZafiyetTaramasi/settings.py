@@ -2,19 +2,30 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
+from ZafiyetTaramasi.security_defaults import (
+    allowed_hosts_from_env, debug_from_env, secret_key_from_env,
+)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Load .env from project root (Proje/.env)
 load_dotenv(BASE_DIR.parent / '.env')
 
-SECRET_KEY = os.environ.get(
-    'DJANGO_SECRET_KEY',
-    'django-insecure-dev-only-change-this-in-production'
-)
+# Güvenli varsayılanlar (V1.1 R5, CLAUDE.md §4): ortam değişkenleri yoksa DEBUG kapalı,
+# Host yalnızca loopback, SECRET_KEY süreç başına rastgele. DEBUG yalnızca açık
+# DJANGO_DEBUG=True ile açılır ve Host kısıtını gevşetmez (joker yok).
+SECRET_KEY, LILITH_SECRET_KEY_SOURCE = secret_key_from_env(os.environ.get('DJANGO_SECRET_KEY'))
 
-DEBUG = os.environ.get('DJANGO_DEBUG', 'True').lower() == 'true'
+DEBUG = debug_from_env(os.environ.get('DJANGO_DEBUG'))
 
-ALLOWED_HOSTS = ['*'] if DEBUG else os.environ.get('DJANGO_ALLOWED_HOSTS', 'localhost').split(',')
+ALLOWED_HOSTS = allowed_hosts_from_env(os.environ.get('DJANGO_ALLOWED_HOSTS'))
+
+# Lilith doğrudan istemciye hizmet verir; ters proxy'nin X-Forwarded-Host / -Port /
+# -Proto başlıklarına güvenilmez (saldırgan kontrollü Host ALLOWED_HOSTS'u atlatamaz).
+# CORS başlığı üretilmez (corsheaders yok) — tarama sonuçları çapraz origin okunamaz.
+USE_X_FORWARDED_HOST = False
+USE_X_FORWARDED_PORT = False
+SECURE_PROXY_SSL_HEADER = None
 
 
 INSTALLED_APPS = [
