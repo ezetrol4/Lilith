@@ -17,7 +17,9 @@ Lilith is intended to support security awareness, vulnerability research, and se
 
 Lilith is an open-source web security assessment framework designed for authorized security testing, research, and education. It focuses on evidence-aware findings, confidence-aware reporting, false-positive reduction, and clear OWASP/CWE/MITRE classification.
 
-`Python 3.12` · `Django 5.0.4` · `Tests: 185 passing` · `License: MIT`
+`Python 3.15.2` · `Django 6.1.3` · `License: MIT`
+
+<sub>V1.0.0 baseline (historical): Python 3.12 · Django 5.0.4 · 185 tests.</sub>
 
 ## Overview
 
@@ -103,15 +105,27 @@ Findings may also include OWASP and CWE classification, and a MITRE ATT&CK refer
 
 ## Installation
 
-Python 3.12 is recommended.
+### Runtime requirements
+
+| Component | Validated version | Notes |
+|---|---|---|
+| Python | **3.15.2** (see `.python-version`) | Supported stable release. Prerelease and end-of-life interpreters are not supported |
+| Django | **6.1.3** | Officially supports Python 3.12–3.15 (3.15 as of 6.1.3) |
+| SQLite | ≥ 3.37 (bundled with Python; 3.53.4 validated) | Django 6.1 minimum |
+| OpenSSL | Bundled with Python (3.5.9 validated) | Default TLS minimum 1.2 |
+
+`requirements.txt` pins every runtime dependency, including transitive ones, to an exact version. `urllib3` is pinned on purpose because Lilith's SSRF-enforcing HTTP session depends on its internals. Development tools such as `pip-audit` are not part of the runtime requirements; install them in a separate environment.
+
+Since Python 3.13, certificate verification is stricter by default (`VERIFY_X509_STRICT`). Certificates that violate RFC 5280 but are accepted by browsers can fail verification. Lilith keeps this strict verification enabled.
 
 ### Windows (PowerShell)
 
 ```powershell
-python -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+python -m pip check
 Copy-Item .env.example .env
 python ZafiyetTaramasi/manage.py migrate
 python ZafiyetTaramasi/manage.py runserver
@@ -120,10 +134,11 @@ python ZafiyetTaramasi/manage.py runserver
 ### Unix / macOS
 
 ```bash
-python3 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+python -m pip check
 cp .env.example .env
 python ZafiyetTaramasi/manage.py migrate
 python ZafiyetTaramasi/manage.py runserver
@@ -132,6 +147,18 @@ python ZafiyetTaramasi/manage.py runserver
 Then open **http://127.0.0.1:8000/**.
 
 This setup is intended for local, development, and educational use. It has not been hardened for, and should not be treated as ready for, a public production deployment.
+
+### Upgrading and rollback
+
+Create a **new** virtual environment for each runtime or dependency upgrade, and keep the previous one until the new one is validated:
+
+1. Create a new venv with the target Python and run `pip install -r requirements.txt`, then `python -m pip check`.
+2. Run `manage.py check`, `manage.py makemigrations --check --dry-run` and the full test suite (three consecutive passes).
+3. Check migrations against a **copy** of `db.sqlite3`, never the original.
+
+To roll back, activate the previous virtual environment and restore the previous `requirements.txt` from git (`git checkout <previous-commit> -- requirements.txt`). The schema did not change in this upgrade, so the database works with both environments.
+
+Use a rollback environment only temporarily: the V1.0 runtime (Django 5.0.4, end of life) has known security advisories.
 
 ### Environment Variables
 
