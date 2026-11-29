@@ -20,6 +20,7 @@ from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingSta
 from . import owasp as owasp_2025
 from .credential_guard import credential_endpoint_reason, credential_form_reason, not_assessed_finding
 from .probe_boundary import default_skip_findings, require_flags
+from .response_semantics import ProbeBlocked, blocked_finding, both_ordinary, raise_if_blocked
 from ..services.evidence_redaction import redact_sensitive_text
 from ..services.safe_http import SafeSession, safe_session
 from ..services.assessment_failure import public_failure_message
@@ -177,10 +178,11 @@ class NoSqlInjectionScanner(Scanner):
     def _submit(self, url: str, method: str, data: dict,
                 session: requests.Session) -> requests.Response | None:
         try:
-            return session.post(url, data=data, timeout=self.timeout) if method == "post" \
-                   else session.get(url, params=data, timeout=self.timeout)
+            res = session.post(url, data=data, timeout=self.timeout) if method == "post" \
+                  else session.get(url, params=data, timeout=self.timeout)
         except requests.RequestException:
-            return None
+            return None                                   # yanıt yok — kanıt değil
+        return raise_if_blocked(res)                      # R9: WAF/rate-limit → tüm yoklamalar durur
 
     # -----------------------------------------------------------------------
     # Tespit yöntemleri — Form
@@ -190,7 +192,7 @@ class NoSqlInjectionScanner(Scanner):
                           field: str, session: requests.Session, result: ScanResult) -> bool:
         """$where ve geçersiz operatörler ile hata mesajı tetiklemeye çalış."""
         baseline_res = self._submit(url, method, self._build_data(details, {field: "lilith_baseline"}), session)
-        baseline_body = baseline_res.content.decode(errors="replace") if baseline_res else ""
+        baseline_body = baseline_res.content.decode(errors="replace") if baseline_res is not None else ""
 
         error_payloads = [
             {"$where": "1==1"},
@@ -213,7 +215,7 @@ class NoSqlInjectionScanner(Scanner):
                     data[name] = inp.get("value") or "test"
 
             res = self._submit(url, method, data, session)
-            if not res:
+            if res is None:
                 continue
             body = res.content.decode(errors="replace")
             matched = _has_nosql_error(body)
@@ -253,7 +255,7 @@ class NoSqlInjectionScanner(Scanner):
         # Önce temiz baseline al
         baseline_data = self._build_data(details, {field: secrets.token_hex(8)})
         baseline_res  = self._submit(url, method, baseline_data, session)
-        if not baseline_res:
+        if not both_ordinary(baseline_res):               # R9: hata sayfası referans olamaz
             return False
         baseline_body = baseline_res.content.decode(errors="replace")
 
@@ -274,7 +276,7 @@ class NoSqlInjectionScanner(Scanner):
 
             true_res  = self._submit(url, method, true_data,  session)
             false_res = self._submit(url, method, false_data, session)
-            if not true_res or not false_res:
+            if not both_ordinary(true_res, false_res):    # R9: durum farkı tek başına kanıt değil
                 continue
 
             true_body  = true_res.content.decode(errors="replace")
@@ -332,7 +334,7 @@ class NoSqlInjectionScanner(Scanner):
         # Baseline: geçersiz rastgele değerler
         baseline_body_map = {f: secrets.token_hex(8) for f in _JSON_FIELDS}
         try:
-            baseline_res  = session.post(url, json=baseline_body_map, timeout=self.timeout)
+            baseline_res  = raise_if_blocked(session.post(url, json=baseline_body_map, timeout=self.timeout))
             baseline_body = baseline_res.content.decode(errors="replace")
         except requests.RequestException:
             return
@@ -340,7 +342,7 @@ class NoSqlInjectionScanner(Scanner):
         for op in _JSON_OPERATORS:
             injected = {f: op for f in _JSON_FIELDS}
             try:
-                res  = session.post(url, json=injected, timeout=self.timeout)
+                res  = raise_if_blocked(session.post(url, json=injected, timeout=self.timeout))
                 body = res.content.decode(errors="replace")
             except requests.RequestException:
                 continue
@@ -369,7 +371,10 @@ class NoSqlInjectionScanner(Scanner):
                 ))
                 return
 
-            # Sonra boolean farkı
+            # Sonra boolean farkı — yalnızca iki sıradan yanıt arasında (R9: 400 şema reddi /
+            # 500 hata sayfası "davranış farkı" değildir)
+            if not both_ordinary(baseline_res, res):
+                continue
             ratio = SequenceMatcher(None, baseline_body, body).ratio()
             if ratio < _BOOL_DIFF_THRESHOLD:
                 result.findings.append(Finding(
@@ -408,7 +413,7 @@ class NoSqlInjectionScanner(Scanner):
 
             # Baseline
             try:
-                baseline_res  = session.get(url, timeout=self.timeout)
+                baseline_res  = raise_if_blocked(session.get(url, timeout=self.timeout))
                 baseline_body = baseline_res.content.decode(errors="replace")
             except requests.RequestException:
                 continue
@@ -420,7 +425,7 @@ class NoSqlInjectionScanner(Scanner):
                 injected[f"{param}[{error_op}]"] = error_val
                 test_url = urlunparse(parsed._replace(query=urlencode(injected)))
                 try:
-                    res  = session.get(test_url, timeout=self.timeout)
+                    res  = raise_if_blocked(session.get(test_url, timeout=self.timeout))
                     body = res.content.decode(errors="replace")
                     matched = _has_nosql_error(body)
                     if matched and matched not in baseline_body.lower():
@@ -453,8 +458,10 @@ class NoSqlInjectionScanner(Scanner):
                     inj[f"{_p}{_s}"] = v
                     return urlunparse(_parsed._replace(query=urlencode(inj)))
                 try:
-                    r_true  = session.get(_make(true_val),  timeout=self.timeout)
-                    r_false = session.get(_make(false_val), timeout=self.timeout)
+                    r_true  = raise_if_blocked(session.get(_make(true_val),  timeout=self.timeout))
+                    r_false = raise_if_blocked(session.get(_make(false_val), timeout=self.timeout))
+                    if not both_ordinary(baseline_res, r_true, r_false):   # R9
+                        continue
                     t_body  = r_true.content.decode(errors="replace")
                     f_body  = r_false.content.decode(errors="replace")
                     ratio_tf = SequenceMatcher(None, t_body, f_body).ratio()
@@ -509,33 +516,38 @@ class NoSqlInjectionScanner(Scanner):
             result.findings.extend(skipped)
             return result
 
-        # URL parametrelerini test et
-        self._test_url_params(target, session, result)
+        try:
+            raise_if_blocked(response)                    # R9: hedef sayfa zaten engelli
+            # URL parametrelerini test et
+            self._test_url_params(target, session, result)
 
-        # JSON endpoint testi (hedef URL kendisi)
-        self._test_json_injection(target, session, result)
+            # JSON endpoint testi (hedef URL kendisi)
+            self._test_json_injection(target, session, result)
 
-        # Form alanlarını test et
-        for form in forms[:self.max_forms]:
-            details    = self._form_details(form)
-            action_url = urljoin(target, details["action"] or target)
-            method     = details["method"]
+            # Form alanlarını test et
+            for form in forms[:self.max_forms]:
+                details    = self._form_details(form)
+                action_url = urljoin(target, details["action"] or target)
+                method     = details["method"]
 
-            # Kimlik bilgisi işleyen formlara payload gönderilmez (P0-4.1) — değerlendirilmedi
-            reason = credential_form_reason(form, action_url)
-            if reason:
-                result.findings.append(not_assessed_finding(action_url, reason))
-                continue
-
-            # Form action URL'si NoSQL endpoint mi?
-            self._test_json_injection(action_url, session, result)
-
-            for field in self._injectable_fields(details)[:self.max_fields_per_form]:
-                # 1. Hata bazlı
-                if self._test_error_based(action_url, method, details, field, session, result):
+                # Kimlik bilgisi işleyen formlara payload gönderilmez (P0-4.1) — değerlendirilmedi
+                reason = credential_form_reason(form, action_url)
+                if reason:
+                    result.findings.append(not_assessed_finding(action_url, reason))
                     continue
 
-                # 2. Boolean bazlı (HTTP parametre kirliliği)
-                self._test_boolean_based(action_url, method, details, field, session, result)
+                # Form action URL'si NoSQL endpoint mi?
+                self._test_json_injection(action_url, session, result)
+
+                for field in self._injectable_fields(details)[:self.max_fields_per_form]:
+                    # 1. Hata bazlı
+                    if self._test_error_based(action_url, method, details, field, session, result):
+                        continue
+
+                    # 2. Boolean bazlı (HTTP parametre kirliliği)
+                    self._test_boolean_based(action_url, method, details, field, session, result)
+        except ProbeBlocked as blocked:
+            result.findings.append(blocked_finding(
+                "NoSQL enjeksiyonu testi durduruldu: engelleme yanıtı", "NoSQL enjeksiyonu", target, blocked))
 
         return result

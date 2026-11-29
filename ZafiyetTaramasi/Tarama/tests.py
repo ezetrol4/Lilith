@@ -8494,6 +8494,18 @@ class _AnyRoute(dict):
         return dict.get(self, key) or (200, _HTML, '<html><body>ok</body></html>')
 
 
+class _UnreachableRoute(dict):
+    """_FakeTransport rotası: tanımsız her URL bağlantı hatası (yanıt yok) üretir."""
+
+    def get(self, key, default=None):
+        if key in self:
+            return dict.get(self, key)
+
+        def unreachable(request):
+            raise requests.exceptions.ConnectionError('unreachable')
+        return unreachable
+
+
 class XssOutcomeSemanticsTest(_SafeHttpTestBase):
     _ONE_FORM = '<html><body><form action="/s" method="get"><input name="q"></form></body></html>'
 
@@ -8569,11 +8581,19 @@ class XssOutcomeSemanticsTest(_SafeHttpTestBase):
                 self._assert_never_secure_or_negative(result)
 
     def test_failed_probes_make_the_assessment_incomplete(self):
-        self._transport({_LAB + '/': (200, _HTML, self._ONE_FORM)})      # diğer her URL 404 → yanıt yok sayılır
+        """R9 DÜZELTMESİ: bu test eskiden 404 yanıtlarını "yanıt yok" sayıyordu (Response
+        truthiness: 4xx falsy). 404 gerçek bir yanıttır; yalnızca YANITSIZ yoklama (ağ hatası)
+        kapsamı eksiltir. 404 + yansıma yok → test edilen kapsamda kanıt yok."""
+        self._transport(_UnreachableRoute({_LAB + '/': (200, _HTML, self._ONE_FORM)}))
         result = XssScanner(active_probes=True).scan(_LAB + '/')
         [outcome] = self._outcomes(result)
         self.assertEqual(outcome.title, XSS_INCOMPLETE_TITLE)
         self.assertIn('yanıt alınamayan yoklama', outcome.evidence)
+
+        self._transport({_LAB + '/': (200, _HTML, self._ONE_FORM)})      # diğer her URL 404 (gerçek yanıt)
+        result = XssScanner(active_probes=True).scan(_LAB + '/')
+        [outcome] = self._outcomes(result)
+        self.assertEqual(outcome.title, XSS_NO_EVIDENCE_TITLE)
 
     def test_default_scan_reports_active_tests_not_executed(self):
         for page in (self._ONE_FORM, '<html><body><script>document.write(location.hash)</script></body></html>'):
@@ -8920,3 +8940,208 @@ class TlsValidationAccuracyTest(TestCase):
             self.assertEqual((error_row.severity, error_row.status), ('INFO', 'INFORMATIONAL'))
             self.assertEqual(error_row.evidence, f'Sonuç: INCOMPLETE — {res.error}')   # beyaz listede
             self.assertNotIn(_TLS_SECRET, json.dumps([r.to_dict() for r in rows]))
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R9: enjeksiyon yanıt semantiği — gerçek requests.Response; truthiness yok;
+# yanıt yok ≠ HTTP hatası; generic 500 / durum farkı / WAF / rate-limit kanıt değil.
+# ---------------------------------------------------------------------------
+
+from .scanners.response_semantics import ResponseKind, classify_response
+from .scanners.xss import BLOCKED_TITLE as XSS_BLOCKED_TITLE
+
+_R9_FORM = '<html><body><form action="/q" method="post"><input name="search"></form></body></html>'
+_BLOCK_CASES = ((403, {}), (406, {}), (419, {}), (429, {}), (503, {'Retry-After': '30'}))
+
+
+def _injection_cwes(result, cwe):
+    return [f for f in result.findings if f.cwe == cwe
+            and f.status in (FindingStatus.CONFIRMED, FindingStatus.POTENTIAL, FindingStatus.MANUAL_REVIEW)]
+
+
+class ResponseClassificationTest(TestCase):
+
+    def test_no_response_is_distinct_from_http_errors(self):
+        cases = [
+            (None, ResponseKind.NO_RESPONSE),
+            (_http_response(200), ResponseKind.ORDINARY),
+            (_http_response(302), ResponseKind.ORDINARY),
+            (_http_response(400), ResponseKind.CLIENT_ERROR),
+            (_http_response(404), ResponseKind.CLIENT_ERROR),
+            (_http_response(500), ResponseKind.SERVER_ERROR),
+            (_http_response(503), ResponseKind.SERVER_ERROR),
+            (_http_response(503, headers={'Retry-After': '5'}), ResponseKind.RATE_LIMITED),
+            (_http_response(429), ResponseKind.RATE_LIMITED),
+            (_http_response(403), ResponseKind.BLOCKED),
+            (_http_response(406), ResponseKind.BLOCKED),
+            (_http_response(419), ResponseKind.BLOCKED),
+        ]
+        for response, kind in cases:
+            with self.subTest(status=getattr(response, 'status_code', None)):
+                self.assertIs(classify_response(response), kind)
+        self.assertFalse(bool(_http_response(500)))          # öncül: 4xx/5xx Response falsy'dir
+        self.assertIsNot(classify_response(_http_response(500)), ResponseKind.NO_RESPONSE)
+
+    def test_no_truthiness_left_in_injection_scanners(self):
+        package = pathlib.Path(__file__).resolve().parent / 'scanners'
+        pattern = _re.compile(r'\bif\s+(not\s+)?[a-z_]*(res|resp)[a-z_]*\s*(:|and\b|or\b)|'
+                              r'[a-z_]*(res|resp)[a-z_]*\s+if\s+[a-z_]*(res|resp)[a-z_]*\s+else')
+        for name in ('sql.py', 'nosql.py', 'xss.py'):
+            code = _code_tokens_only((package / name).read_text(encoding='utf-8'))
+            self.assertEqual(pattern.findall(code), [], name)
+
+
+@patch('Tarama.scanners.sql.requests.Session')
+class SqlResponseSemanticsTest(TestCase):
+
+    def _scan(self, MockSession, post):
+        instance = MockSession.return_value
+        instance.get.side_effect = lambda url, **kw: _http_response(200, _R9_FORM, url=url)
+        posts = []
+
+        def recorder(url, data=None, **kw):
+            posts.append((data or {}).get('search', ''))
+            return post((data or {}).get('search', ''))
+        instance.post.side_effect = recorder
+        return SqlInjectionScanner(active_probes=True).scan('https://example.com'), posts
+
+    def test_db_error_on_500_page_is_potential_not_confirmed(self, MockSession):
+        result, _ = self._scan(MockSession, lambda v: _http_response(200, '<html>ok</html>') if v == 'lilith_baseline'
+                               else _http_response(500, '<html>You have an error in your SQL syntax near</html>'))
+        error = next(f for f in result.findings if 'Database Error Triggered' in f.title)
+        self.assertEqual((error.severity, error.status), (Severity.HIGH, FindingStatus.POTENTIAL))
+
+    def test_existing_db_error_on_500_baseline_is_not_new_evidence(self, MockSession):
+        page = '<html>You have an error in your SQL syntax</html>'
+        result, _ = self._scan(MockSession, lambda v: _http_response(500, page))
+        self.assertEqual(_injection_cwes(result, 'CWE-89'), [])
+
+    def test_generic_500_never_establishes_sql_injection(self, MockSession):
+        result, _ = self._scan(MockSession, lambda v: _http_response(200, '<html>Results for x</html>')
+                               if v in ('lilith_baseline', 'test') else
+                               _http_response(500, '<html><h1>Internal Server Error</h1></html>'))
+        self.assertEqual(_injection_cwes(result, 'CWE-89'), [])
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+    def test_status_difference_alone_is_not_boolean_or_union_evidence(self, MockSession):
+        def post(v):
+            if "1'='2" in v or '1=2' in v or 'ORDER BY' in v:
+                return _http_response(404, '<html>Not found</html>')
+            return _http_response(200, '<html><table><tr>row</tr></table></html>')
+        result, _ = self._scan(MockSession, post)
+        self.assertEqual(_injection_cwes(result, 'CWE-89'), [])
+
+    def test_waf_and_rate_limit_stop_all_probes_without_evidence(self, MockSession):
+        for status, headers in _BLOCK_CASES:
+            with self.subTest(status=status):
+                waf = _http_response(status, '<html>Request blocked: SQL syntax error detected</html>',
+                                     headers=headers)
+                result, posts = self._scan(
+                    MockSession, lambda v, w=waf: _http_response(200, '<html>ok</html>') if v == 'lilith_baseline' else w)
+                self.assertEqual(_injection_cwes(result, 'CWE-89'), [])
+                note = next(f for f in result.findings if f.title.startswith('SQL enjeksiyonu testi durduruldu'))
+                self.assertEqual(note.status, FindingStatus.INFORMATIONAL)
+                self.assertTrue(note.evidence.startswith(f'Sonuç: BLOCKED — HTTP {status}'))
+                self.assertEqual(len(posts), 2)                       # baseline + ilk payload, sonra DUR
+                self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+    def test_plain_503_is_server_error_not_rate_limit(self, MockSession):
+        result, posts = self._scan(MockSession, lambda v: _http_response(503, '<html>Service down</html>'))
+        self.assertFalse([f for f in result.findings if f.title.startswith('SQL enjeksiyonu testi durduruldu')])
+        self.assertGreater(len(posts), 2)
+        self.assertEqual(_injection_cwes(result, 'CWE-89'), [])
+
+
+@patch('Tarama.scanners.nosql.requests.Session')
+class NoSqlResponseSemanticsTest(TestCase):
+
+    def _scan(self, MockSession, get=None, post=None, target='https://example.com'):
+        instance = MockSession.return_value
+        instance.get.side_effect = get or (lambda url, **kw: _http_response(200, _R9_FORM, url=url))
+        instance.post.side_effect = post or (lambda url, **kw: _http_response(200, '<html>ok</html>'))
+        return NoSqlInjectionScanner(active_probes=True).scan(target)
+
+    def test_mongo_error_on_500_is_potential(self, MockSession):
+        def post(url, data=None, **kw):
+            if any('[' in k for k in (data or {})):
+                return _http_response(500, '<html>MongoError: unknown operator $invalidop</html>')
+            return _http_response(200, '<html>ok</html>')
+        result = self._scan(MockSession, post=post)
+        error = next(f for f in result.findings if 'Database Error Triggered' in f.title)
+        self.assertEqual(error.status, FindingStatus.POTENTIAL)
+
+    def test_schema_rejection_is_not_a_behavior_difference(self, MockSession):
+        api = 'https://example.com/api/items'
+
+        def post(url, json=None, data=None, **kw):
+            values = list((json or data or {}).values())
+            if any(isinstance(v, dict) for v in values):
+                return _http_response(400, '{"error": "field must be a string"}')
+            return _http_response(200, '{"items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]}')
+        result = self._scan(MockSession, get=lambda url, **kw: _http_response(200, '{"ok": true}', url=url),
+                            post=post, target=api)
+        self.assertEqual(_injection_cwes(result, 'CWE-943'), [])
+
+    def test_waf_stops_nosql_probes(self, MockSession):
+        for status, headers in _BLOCK_CASES:
+            with self.subTest(status=status):
+                waf = _http_response(status, '<html>blocked</html>', headers=headers)
+                result = self._scan(MockSession, post=lambda url, **kw: waf)
+                self.assertEqual(_injection_cwes(result, 'CWE-943'), [])
+                note = next(f for f in result.findings if f.title.startswith('NoSQL enjeksiyonu testi durduruldu'))
+                self.assertTrue(note.evidence.startswith(f'Sonuç: BLOCKED — HTTP {status}'))
+
+
+@patch('Tarama.scanners.xss.requests.Session')
+class XssResponseSemanticsTest(TestCase):
+    _FORM = '<html><body><form action="/s" method="post"><input name="q"></form></body></html>'
+
+    def _scan(self, MockSession, post):
+        instance = MockSession.return_value
+        instance.get.side_effect = lambda url, **kw: _http_response(200, self._FORM, url=url)
+        instance.post.side_effect = lambda url, data=None, **kw: post((data or {}).get('q', ''))
+        return XssScanner(active_probes=True).scan('https://example.com')
+
+    def test_reflection_in_error_page_is_potential_never_confirmed(self, MockSession):
+        result = self._scan(MockSession, lambda v: _http_response(400, f'<html><body>Invalid: {v}</body></html>'))
+        positives = _injection_cwes(result, 'CWE-79')
+        self.assertTrue(positives)
+        self.assertTrue(all(f.status != FindingStatus.CONFIRMED for f in positives))
+        self.assertNotIn(XSS_NO_EVIDENCE_TITLE, [f.title for f in result.findings])
+
+    def test_unreflected_error_responses_are_tested_scope_not_incomplete(self, MockSession):
+        result = self._scan(MockSession, lambda v: _http_response(500, '<html>Internal Server Error</html>'))
+        titles = [f.title for f in result.findings]
+        self.assertIn(XSS_NO_EVIDENCE_TITLE, titles)
+        self.assertEqual(_injection_cwes(result, 'CWE-79'), [])
+
+    def test_waf_and_rate_limit_stop_xss_and_mark_incomplete(self, MockSession):
+        for status, headers in _BLOCK_CASES:
+            with self.subTest(status=status):
+                result = self._scan(MockSession, lambda v, s=status, h=headers:
+                                    _http_response(s, f'<html>blocked {v}</html>', headers=h))
+                titles = [f.title for f in result.findings]
+                self.assertIn(XSS_BLOCKED_TITLE, titles)
+                outcome = next(f for f in result.findings if f.title == XSS_INCOMPLETE_TITLE)
+                self.assertIn('engelleme yanıtı', outcome.evidence)
+                self.assertEqual(_injection_cwes(result, 'CWE-79'), [])        # WAF sayfasındaki yansıma kanıt değil
+                self.assertNotIn(XSS_NO_EVIDENCE_TITLE, titles)
+                self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+
+class InjectionDefaultBoundaryUnchangedTest(_SafeHttpTestBase):
+    """R9 sonrası varsayılan sınır aynı: hata/engelleme sayfası döndüren hedefte de tek GET."""
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP]})
+
+    def test_default_scans_still_send_zero_payloads(self):
+        for status in (200, 403, 429, 500):
+            for scanner_cls in (SqlInjectionScanner, XssScanner, CmdInjectionScanner, NoSqlInjectionScanner):
+                with self.subTest(status=status, scanner=scanner_cls.__name__):
+                    transport = self._transport({_LAB + '/?id=1': (status, _HTML, _R9_FORM)})
+                    result = scanner_cls().scan(_LAB + '/?id=1')
+                    self.assertEqual(transport.requested, [('GET', _LAB + '/?id=1')])
+                    self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+                    self.assertFalse([f for f in result.findings if f.title.endswith('engelleme yanıtı')])
