@@ -20,6 +20,28 @@ When reporting, please include:
 - Impact
 - Suggested remediation, if known
 
+## Deployment Model
+
+Lilith is a **single-user, local** tool. It has **no authentication or authorization**: anyone who can send HTTP requests to it can start scans and read all stored scan results.
+
+Secure defaults (no configuration needed):
+
+- `DEBUG` is off unless explicitly enabled with `DJANGO_DEBUG=True`.
+- Only `localhost`, `127.0.0.1` and `[::1]` are accepted as `Host`. Other hosts get `400`, which blocks DNS rebinding. Wildcard `DJANGO_ALLOWED_HOSTS` entries are refused.
+- `X-Forwarded-Host`, `X-Forwarded-Port` and `X-Forwarded-Proto` are not trusted.
+- No CORS headers are sent, and CSRF protection is enforced on every endpoint that starts a scan.
+- If `DJANGO_SECRET_KEY` is missing, a random per-process key is used. Published example keys are never used.
+- Rejected scan targets get fixed messages that do not reveal resolved internal addresses, DNS details or credentials.
+
+**Remote or multi-user deployment is not supported in V1.1.** Exposing Lilith beyond the local machine requires, at minimum:
+
+- authentication and per-user authorization for the UI and API;
+- TLS, with HSTS, secure session/CSRF cookies and an HTTPS redirect;
+- a reverse proxy explicitly configured for the forwarded headers it sets;
+- network access controls and rate limiting.
+
+None of these are provided by Lilith. Reports that depend on an exposed deployment without these controls are out of scope.
+
 ## Scope
 
 Security issues in Lilith itself are in scope for this policy.

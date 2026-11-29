@@ -1,3 +1,6 @@
+import logging
+import re
+
 from django.http import JsonResponse
 from django.shortcuts import render, redirect
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
@@ -8,27 +11,49 @@ from .scanners.sql import SqlInjectionScanner
 from .scanners.xss import XssScanner
 from .scanners.base import summarize_findings
 from .services.evidence_redaction import redact_sensitive_text, redact_sensitive_url
-from .services.ssrf_guard import validate_url, SSRFError
+from .services.ssrf_guard import PUBLIC_INVALID_URL_MESSAGE, SSRFError, validate_url
 from .services.scan_runner import start_scan
 from .models import ScanJob
+
+logger = logging.getLogger(__name__)
+
+
+# "şema://" öneki (RFC 3986 şema sözdizimi). Şemasız girdiye https:// eklenir; şemalı
+# girdi olduğu gibi kalır ve SSRF katmanı desteklenmeyen şemayı reddeder.
+_SCHEME_PREFIX = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*://')
 
 
 def _normalize_url(url: str) -> str:
     url = url.strip()
-    if url and not url.startswith(('http://', 'https://')):
+    # Eskiden http(s) dışı her girdinin başına https:// ekleniyordu: `ftp://u:p@h/` →
+    # `https://ftp://u:p@h/` (host "ftp") kabul ediliyor, şema reddi hiç çalışmıyor ve
+    # kimlik bilgisi URL redaksiyonundan kaçıp kalıcı hedefe yazılıyordu (R6).
+    if url and not _SCHEME_PREFIX.match(url):
         url = 'https://' + url
     return url
 
 
 def _parse_target(request) -> tuple[str, None] | tuple[None, str]:
-    """Returns (url, None) on success or (None, error_message) on failure."""
+    """Returns (url, None) on success or (None, error_message) on failure.
+
+    Hata mesajı herkese açıktır (API/arayüz): yalnızca sabit `SSRFError.public_message`
+    döner — çözümlenen iç IP, resolver ayrıntısı, istisna metni ve hedef URL (kimlik
+    bilgisi içerebilir) yanıta girmez (CLAUDE.md §6, R6). Tanı yalnızca sunucu logunda;
+    log da hedef URL'yi içermez.
+    """
     url = _normalize_url(request.POST.get('url_param', ''))
     if not url:
         return None, "URL boş olamaz."
     try:
         validate_url(url)
     except SSRFError as e:
-        return None, str(e)
+        logger.info("Scan target rejected by SSRF policy: %s", e)
+        return None, e.public_message
+    except ValueError:
+        # Ayrıştırılamayan URL (ör. bozuk IPv6 literal, geçersiz IDNA etiketi): 500 yerine
+        # sabit mesaj — istisna metni (girdiyi yansıtabilir) döndürülmez.
+        logger.info("Scan target rejected: malformed URL")
+        return None, PUBLIC_INVALID_URL_MESSAGE
     return url, None
 
 

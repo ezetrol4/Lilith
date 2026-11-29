@@ -128,7 +128,7 @@ pip install -r requirements.txt
 python -m pip check
 Copy-Item .env.example .env
 python ZafiyetTaramasi/manage.py migrate
-python ZafiyetTaramasi/manage.py runserver
+python ZafiyetTaramasi/manage.py runserver --insecure
 ```
 
 ### Unix / macOS
@@ -141,10 +141,12 @@ pip install -r requirements.txt
 python -m pip check
 cp .env.example .env
 python ZafiyetTaramasi/manage.py migrate
-python ZafiyetTaramasi/manage.py runserver
+python ZafiyetTaramasi/manage.py runserver --insecure
 ```
 
 Then open **http://127.0.0.1:8000/**.
+
+`DEBUG` is off by default. Django's development server serves static files (the stylesheet) only in `DEBUG` mode unless `--insecure` is passed. Despite its name, `--insecure` only lets this local development server serve static files; it does not disable any security control. Alternatively, opt in to development mode with `DJANGO_DEBUG=True` in `.env`, local use only. `runserver` listens on `127.0.0.1` by default; do not bind it to `0.0.0.0`.
 
 This setup is intended for local, development, and educational use. It has not been hardened for, and should not be treated as ready for, a public production deployment.
 
@@ -162,13 +164,13 @@ Use a rollback environment only temporarily: the V1.0 runtime (Django 5.0.4, end
 
 ### Environment Variables
 
-`.env.example` documents every variable the application reads. Copy it to `.env` and adjust as needed — never commit `.env` itself.
+`.env.example` documents every variable the application reads. Copy it to `.env` and adjust as needed — never commit `.env` itself. Every variable is optional: when a variable is absent or empty, Lilith uses the secure default.
 
-| Variable | Purpose |
-|---|---|
-| `DJANGO_SECRET_KEY` | Django's cryptographic signing key. Generate a real value for anything beyond local use. |
-| `DJANGO_DEBUG` | Enables Django's debug mode. Keep `True` only for local development. |
-| `DJANGO_ALLOWED_HOSTS` | Comma-separated hostnames allowed to serve the app when `DJANGO_DEBUG` is `False`. |
+| Variable | Default when unset | Purpose |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | Random key generated at each start (sessions such as `/admin` logins do not survive a restart) | Django's signing key. Set a strong value for persistent sessions or any multi-process use. Published example values are never used: Lilith replaces them with a random key and reports system check warning `lilith.W001` |
+| `DJANGO_DEBUG` | `False` | Development mode, enabled only by explicit opt-in (`True`). It shows tracebacks and settings, so use it for local development only. It never relaxes host validation |
+| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated, explicit host names. Wildcards (`*`, `.example.com`) are refused at start-up. Requests with any other `Host` header get `400`, which blocks DNS-rebinding access to scan results |
 
 ## Usage
 
@@ -228,6 +230,8 @@ V1's security-relevant design choices:
 - **Sanitized error handling.** Unexpected internal exception details are not exposed through the API or frontend — the server-side log receives the full detail; the client receives a generic, sanitized message.
 - **Untrusted output handling.** The frontend treats every scan-result string as untrusted data and renders evidence using safe text insertion rather than raw HTML.
 - **Local-first data.** Scan results are stored locally in SQLite by default; nothing is sent to a third-party service.
+- **Secure defaults.** `DEBUG` is off, only loopback `Host` headers are accepted, forwarded-host headers are not trusted, no CORS headers are sent, and CSRF protection stays enabled for every scan-starting endpoint.
+- **Deployment model.** Lilith is a single-user, local tool **without authentication or authorization**: anyone who can reach its HTTP port can start scans and read every scan result. Do not expose it on a network. Remote or multi-user deployment requires authentication, authorization, TLS (`SECURE_*` / secure cookies — the four `manage.py check --deploy` warnings that remain are HTTPS-only settings left off for local HTTP), a reverse proxy configured for trusted forwarded headers, and network access controls. None of these are provided in V1.1. See [SECURITY.md](SECURITY.md).
 
 Lilith has not undergone a formal third-party security audit. Treat it as a V1 open-source project, not an audited product.
 
