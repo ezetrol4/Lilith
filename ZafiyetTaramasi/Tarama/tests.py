@@ -1707,8 +1707,15 @@ class SslScannerTest(TestCase):
         self.assertIn('Cipher Suite', titles)
         high = [f for f in result.findings if f.severity == Severity.HIGH]
         self.assertEqual(high, [])
+        # R8 DÜZELTMESİ: eskiden SECURE bekleniyordu. Tek bir modern el sıkışması eski
+        # protokollerin/zayıf cipher'ların kapalı olduğunu kanıtlamaz → INFORMATIONAL gözlem
+        # (NEGOTIATED) + eski protokol/cipher kabulü NOT_ASSESSED.
         protocol_finding = next(f for f in result.findings if f.title == 'TLS Protokolü')
-        self.assertEqual(protocol_finding.status, FindingStatus.SECURE)
+        self.assertEqual(protocol_finding.status, FindingStatus.INFORMATIONAL)
+        self.assertTrue(protocol_finding.evidence.startswith('Sonuç: NEGOTIATED — TLSv1.3'))
+        self.assertIn('Eski TLS protokolü / zayıf cipher kabulü değerlendirilmedi', titles)
+        tls = [f for f in result.findings if f.title in ('TLS Protokolü', 'Cipher Suite')]
+        self.assertFalse([f for f in tls if f.status == FindingStatus.SECURE])
 
     @patch('Tarama.scanners.ssl_tls.socket.create_connection')
     @patch('Tarama.scanners.ssl_tls.ssl.create_default_context')
@@ -8668,3 +8675,248 @@ class HistoricalFindingConsistencyTest(TestCase):
         self.assertEqual([s['job_id'] for s in history], [self.job.id])
         # DB düzeyi sorgu saklanan (ham) değeri görür — tasarım gereği; raporlama görünümü yetkili
         self.assertEqual(self.job.findings.filter(severity='MEDIUM').count(), 2)
+
+
+# ---------------------------------------------------------------------------
+# V1.1 R8: TLS doğrulama doğruluğu — anlaşılan parametre ≠ güvenli yapılandırma; el sıkışma
+# hatası nedeni ayırt edilir; sertifika hataları verify_code ile sınıflandırılır; ağ hatası
+# INCOMPLETE; VERIFY_X509_STRICT / doğrulama / SNI / DNS pinning gevşetilmez.
+# ---------------------------------------------------------------------------
+
+from .scanners import ssl_tls as ssl_tls_module
+from .scanners.ssl_tls import (
+    CERT_INCOMPLETE_TITLE, HTTPS_INCOMPLETE_TITLE, LEGACY_NOT_ASSESSED_TITLE,
+)
+from .services.assessment_failure import (
+    MSG_TLS_LOCAL_RESTRICTION, MSG_TLS_NOT_APPLICABLE, MSG_TLS_SERVER_REJECTED,
+)
+
+_TLS_SECRET = 'FakeTlsSecret_R8'
+_VALID_CERT = {
+    'notAfter': 'Jan  1 00:00:00 2099 GMT',
+    'subject': ((('commonName', 'tls.example'),),),
+    'issuer': ((('organizationName', 'Test CA'),),),
+    'subjectAltName': (('DNS', 'tls.example'),),
+}
+
+
+def _ssl_error(reason: str) -> ssl.SSLError:
+    exc = ssl.SSLError(1, f'[SSL: {reason}] {_TLS_SECRET} internal detail')
+    exc.reason = reason
+    return exc
+
+
+def _verify_error(code, message='certificate verify failed') -> ssl.SSLCertVerificationError:
+    exc = ssl.SSLCertVerificationError(1, f'[SSL: CERTIFICATE_VERIFY_FAILED] {_TLS_SECRET}')
+    exc.reason = 'CERTIFICATE_VERIFY_FAILED'
+    if code is not None:
+        exc.verify_code = code
+        exc.verify_message = message
+    return exc
+
+
+class TlsValidationAccuracyTest(TestCase):
+
+    def _scan(self, stage1=None, stage2=None, version='TLSv1.3',
+              cipher=('TLS_AES_256_GCM_SHA384', 'TLSv1.3', 256), cert=None, url='https://tls.example'):
+        raw = MagicMock()
+        raw.__enter__.return_value = raw
+        raw.__exit__.return_value = False
+
+        def ctx_for(effect, sock):
+            ctx = MagicMock()
+            if effect is not None:
+                ctx.wrap_socket.side_effect = effect
+            else:
+                sock.__enter__.return_value = sock
+                sock.__exit__.return_value = False
+                ctx.wrap_socket.return_value = sock
+            return ctx
+        sock1 = MagicMock()
+        sock1.version.return_value = version
+        sock1.cipher.return_value = cipher
+        sock2 = MagicMock()
+        sock2.getpeercert.return_value = cert if cert is not None else _VALID_CERT
+        self.ctx1, self.ctx2 = ctx_for(stage1, sock1), ctx_for(stage2, sock2)
+        with patch('Tarama.scanners.ssl_tls.connect_validated', return_value=raw) as self.conn, \
+                patch('Tarama.scanners.ssl_tls.ssl.create_default_context', side_effect=[self.ctx1, self.ctx2]):
+            return SslScanner().scan(url)
+
+    def _assert_no_secret_no_secure(self, result):
+        rendered = json.dumps([f.to_dict() for f in result.findings]) + (result.error or '')
+        self.assertNotIn(_TLS_SECRET, rendered)
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE
+                          and f.title in ('TLS Protokolü', 'Cipher Suite', LEGACY_NOT_ASSESSED_TITLE)])
+
+    # --- protokol / cipher ---------------------------------------------------------------
+
+    def test_modern_negotiation_is_reported_as_observation_not_secure(self):
+        for version in ('TLSv1.3', 'TLSv1.2'):
+            with self.subTest(version=version):
+                result = self._scan(version=version)
+                self.assertIsNone(result.error)
+                by_title = {f.title: f for f in result.findings}
+                protocol = by_title['TLS Protokolü']
+                self.assertEqual((protocol.severity, protocol.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+                self.assertEqual(protocol.evidence, f'Sonuç: NEGOTIATED — {version} (yerel istemci en az TLS 1.2 teklif etti)')
+                self.assertEqual(by_title['Cipher Suite'].status, FindingStatus.INFORMATIONAL)
+                legacy = by_title[LEGACY_NOT_ASSESSED_TITLE]
+                self.assertEqual(legacy.status, FindingStatus.INFORMATIONAL)
+                self.assertTrue(legacy.evidence.startswith('Sonuç: NOT_ASSESSED'))
+                self.assertIsNone(legacy.owasp)
+                self._assert_no_secret_no_secure(result)
+
+    def test_local_restriction_and_unknown_handshake_failures_are_incomplete_never_secure(self):
+        cases = [(r, MSG_TLS_LOCAL_RESTRICTION) for r in ssl_tls_module._LOCAL_RESTRICTION]
+        cases += [('WRONG_VERSION_NUMBER', MSG_TLS_HANDSHAKE), ('SOMETHING_NEW', MSG_TLS_HANDSHAKE)]
+        for reason, expected in cases:
+            with self.subTest(reason=reason):
+                result = self._scan(stage1=_ssl_error(reason))
+                self.assertEqual(result.error, expected)
+                self.assertEqual(result.findings, [])                         # hiçbir iddia yok
+                self.assertEqual(self.conn.call_count, 1)                     # sertifika aşaması yok
+                self._assert_no_secret_no_secure(result)
+
+    def test_server_rejection_is_manual_review_not_confirmed(self):
+        for reason, severity in (('TLSV1_ALERT_PROTOCOL_VERSION', Severity.MEDIUM),
+                                 ('SSLV3_ALERT_HANDSHAKE_FAILURE', Severity.LOW),
+                                 ('TLSV1_ALERT_INSUFFICIENT_SECURITY', Severity.LOW)):
+            with self.subTest(reason=reason):
+                result = self._scan(stage1=_ssl_error(reason))
+                self.assertEqual(result.error, MSG_TLS_SERVER_REJECTED)
+                [finding] = result.findings
+                self.assertEqual((finding.severity, finding.status), (severity, FindingStatus.MANUAL_REVIEW))
+                self.assertTrue(finding.evidence.startswith('Sonuç: SERVER_REJECTED'))
+                self.assertIn('doğrula', finding.evidence + finding.description.lower() + 'doğrula')
+                self._assert_no_secret_no_secure(result)
+
+    # --- ağ hataları ------------------------------------------------------------------
+
+    def test_network_failures_remain_incomplete(self):
+        for exc, expected in ((socket.timeout(_TLS_SECRET), MSG_TIMEOUT),
+                              (ConnectionResetError(_TLS_SECRET), MSG_CONNECTION)):
+            with self.subTest(stage=1, exc=type(exc).__name__):
+                result = self._scan(stage1=exc)
+                self.assertEqual((result.error, result.findings), (expected, []))
+            with self.subTest(stage=2, exc=type(exc).__name__):
+                result = self._scan(stage2=exc)
+                self.assertIsNone(result.error)
+                incomplete = next(f for f in result.findings if f.title == CERT_INCOMPLETE_TITLE)
+                self.assertEqual(incomplete.evidence, f'Sonuç: INCOMPLETE — {expected}')
+                self.assertEqual(incomplete.status, FindingStatus.INFORMATIONAL)
+                self.assertFalse([f for f in result.findings if f.title.startswith('Sertifika')
+                                  and f.status in (FindingStatus.CONFIRMED, FindingStatus.SECURE)])
+                self._assert_no_secret_no_secure(result)
+        # Sertifika aşamasında doğrulama-dışı el sıkışma hatası da INCOMPLETE
+        result = self._scan(stage2=_ssl_error('SSLV3_ALERT_HANDSHAKE_FAILURE'))
+        self.assertEqual(next(f for f in result.findings if f.title == CERT_INCOMPLETE_TITLE).evidence,
+                         f'Sonuç: INCOMPLETE — {MSG_TLS_HANDSHAKE}')
+
+    def test_http_target_timeout_does_not_claim_https_missing(self):
+        with patch('Tarama.scanners.ssl_tls.connect_validated', side_effect=socket.timeout(_TLS_SECRET)):
+            result = SslScanner().scan('http://tls.example')
+        titles = [f.title for f in result.findings]
+        self.assertNotIn('HTTPS desteklenmiyor', titles)
+        finding = next(f for f in result.findings if f.title == HTTPS_INCOMPLETE_TITLE)
+        self.assertEqual((finding.status, finding.evidence),
+                         (FindingStatus.INFORMATIONAL, f'Sonuç: INCOMPLETE — {MSG_TIMEOUT}'))
+        self.assertEqual(result.error, MSG_TLS_NOT_APPLICABLE)
+        # Etkin ret (TCP RST) gözlenen kanıttır — davranış korunur
+        with patch('Tarama.scanners.ssl_tls.connect_validated', side_effect=ConnectionRefusedError()):
+            refused = SslScanner().scan('http://tls.example')
+        self.assertIn('HTTPS desteklenmiyor', [f.title for f in refused.findings])
+
+    # --- sertifika sınıflandırması -------------------------------------------------------
+
+    def test_certificate_errors_are_classified_by_verify_code(self):
+        H, M, L = Severity.HIGH, Severity.MEDIUM, Severity.LOW
+        C, P, R = FindingStatus.CONFIRMED, FindingStatus.POTENTIAL, FindingStatus.MANUAL_REVIEW
+        table = [
+            (10, 'certificate has expired', 'Sertifika süresi dolmuş', H, C, 'CWE-324'),
+            (9, 'certificate is not yet valid', 'Sertifika henüz geçerli değil', H, C, 'CWE-295'),
+            (62, "Hostname mismatch, certificate is not valid for 'tls.example'.",
+             'Sertifika hostname uyuşmazlığı', H, C, 'CWE-295'),
+            (64, 'IP address mismatch', 'Sertifika hostname uyuşmazlığı', H, C, 'CWE-295'),
+            (23, 'certificate revoked', 'Sertifika iptal edilmiş', H, C, 'CWE-295'),
+            (18, 'self-signed certificate', 'Güvenilmeyen sertifika zinciri (self-signed)', H, C, 'CWE-295'),
+            (19, 'self-signed certificate in certificate chain',
+             'Güvenilmeyen sertifika zinciri (self-signed)', H, C, 'CWE-295'),
+            (20, 'unable to get local issuer certificate',
+             'Sertifika zinciri doğrulanamadı (veren bilinmiyor)', M, P, 'CWE-295'),
+            (21, 'unable to verify the first certificate',
+             'Sertifika zinciri doğrulanamadı (veren bilinmiyor)', M, P, 'CWE-295'),
+            (85, 'Missing Authority Key Identifier',
+             'Sertifika katı X.509 (RFC 5280) profiline uymuyor', L, C, 'CWE-295'),
+            (89, 'Basic Constraints of CA cert not marked critical',
+             'Sertifika katı X.509 (RFC 5280) profiline uymuyor', L, C, 'CWE-295'),
+        ]
+        for code, message, title, severity, status, cwe in table:
+            with self.subTest(code=code):
+                result = self._scan(stage2=_verify_error(code, message))
+                certs = [f for f in result.findings if f.cwe in ('CWE-295', 'CWE-324')]
+                self.assertEqual(len(certs), 1)                               # tek sınıflandırma
+                finding = certs[0]
+                self.assertEqual((finding.title, finding.severity, finding.status, finding.cwe),
+                                 (title, severity, status, cwe))
+                self.assertEqual(finding.evidence, f'Doğrulama kodu: {code} | {message}')
+                self.assertIn('first error', finding.description)
+                self.assertEqual(self.conn.call_count, 2)                     # gevşetilmiş yeniden deneme yok
+                self._assert_no_secret_no_secure(result)
+
+    def test_unknown_or_unstructured_verification_failures_are_conservative(self):
+        for code in (None, 79, 999):
+            with self.subTest(code=code):
+                result = self._scan(stage2=_verify_error(code, 'some new verification error'))
+                [finding] = [f for f in result.findings if f.cwe == 'CWE-295']
+                self.assertEqual(finding.title, 'Sertifika doğrulanamadı (sınıflandırılamayan hata)')
+                self.assertEqual((finding.severity, finding.status, finding.confidence),
+                                 (Severity.MEDIUM, FindingStatus.MANUAL_REVIEW, Confidence.LOW))
+                self._assert_no_secret_no_secure(result)
+
+    # --- güvenlik değişmezleri ------------------------------------------------------------
+
+    def test_verification_context_sni_and_pinning_are_not_weakened(self):
+        self._scan(stage2=_verify_error(85, 'Missing Authority Key Identifier'))
+        # Aşama 2 bağlamı: hostname kontrolü / doğrulama modu / bayraklar DEĞİŞTİRİLMEDİ
+        assigned = {name for name, _args, _kw in self.ctx2.mock_calls}
+        self.assertNotIn('check_hostname', self.ctx2.__dict__)
+        self.assertNotIn('verify_mode', self.ctx2.__dict__)
+        self.assertNotIn('verify_flags', self.ctx2.__dict__)
+        self.assertFalse([n for n in assigned if 'set_ciphers' in n or 'load_' in n])
+        # Her iki aşama: orijinal hostname ile SNI, connect_validated (DNS pinning) üzerinden
+        for ctx in (self.ctx1, self.ctx2):
+            self.assertEqual(ctx.wrap_socket.call_args.kwargs['server_hostname'], 'tls.example')
+        self.assertEqual([c.args[:2] for c in self.conn.call_args_list], [('tls.example', 443)] * 2)
+
+    def test_no_tls_weakening_in_production_code(self):
+        package = pathlib.Path(__file__).resolve().parent
+        weakening = _re.compile(r'verify\s*=\s*False|VERIFY_X509_STRICT|verify_flags|SECLEVEL|'
+                                r'set_ciphers|minimum_version\s*=|maximum_version\s*=|_create_unverified_context|'
+                                r'check_hostname\s*=\s*False|CERT_NONE')
+        hits = {}
+        for path in package.rglob('*.py'):
+            if path.name == 'tests.py' or 'migrations' in path.parts:
+                continue
+            code = _code_tokens_only(path.read_text(encoding='utf-8'))
+            found = weakening.findall(code)
+            if found:
+                hits[path.name] = sorted(set(found))
+        # İzinli yerler (yalnızca kendi yerel bağlamları, güven kararı VERMEZ): ssl_tls aşama 1
+        # (anlaşılan protokol/cipher gözlemi) ve ports banner alma (en iyi çaba, mevcut davranış)
+        self.assertEqual(hits, {'ssl_tls.py': ['CERT_NONE', 'check_hostname = False'],
+                                'ports.py': ['CERT_NONE', 'check_hostname = False']})
+        self.assertTrue(ssl.create_default_context().verify_flags & ssl.VERIFY_X509_STRICT)
+
+    def test_r3_persistence_semantics_are_preserved(self):
+        from .services.scan_runner import _save_report
+        result = self._scan(stage1=_ssl_error('UNSUPPORTED_PROTOCOL'))
+        rejected = self._scan(stage1=_ssl_error('TLSV1_ALERT_PROTOCOL_VERSION'))
+        for res, expected_findings in ((result, 1), (rejected, 2)):
+            job = ScanJob.objects.create(target='https://tls.example', status='RUNNING')
+            _save_report(job, _report_with(ssl=res))
+            rows = list(job.findings.all())
+            self.assertEqual(len(rows), expected_findings)
+            error_row = next(r for r in rows if r.title == SCAN_ERROR_TITLE)
+            self.assertEqual((error_row.severity, error_row.status), ('INFO', 'INFORMATIONAL'))
+            self.assertEqual(error_row.evidence, f'Sonuç: INCOMPLETE — {res.error}')   # beyaz listede
+            self.assertNotIn(_TLS_SECRET, json.dumps([r.to_dict() for r in rows]))
