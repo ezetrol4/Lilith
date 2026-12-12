@@ -9591,3 +9591,46 @@ class ErrorDisclosureAccuracyTest(_SafeHttpTestBase):
         self.assertTrue([f for f in result.findings if f.title == 'Application Stack Trace Disclosure'])
         for title in (ERROR_PAGES_NO_EVIDENCE_TITLE, ERROR_PAGES_PARTIAL_TITLE, ERROR_PAGES_INCOMPLETE_TITLE):
             self.assertNotIn(title, [f.title for f in result.findings])
+
+# --- V1.1 R10: sürüm meta verisi (tek kaynak) ---------------------------------------------
+
+from .version import __version__ as LILITH_VERSION
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+
+class VersionMetadataTest(TestCase):
+    """R10: dashboard sürümü yalnızca Tarama/version.py'deki sabitten gösterir; şablonlarda
+    sabit kodlanmış sürüm dizgisi kalmaz; yayımlanan belgeler aynı sürümü anar.
+    Sürüm sabiti yayımlanmış bir sürümü kanıtlamaz (tag/release ayrı yayın kapısıdır)."""
+
+    def test_version_constant_is_plain_semver(self):
+        self.assertRegex(LILITH_VERSION, r'^\d+\.\d+\.\d+$')
+
+    def test_dashboard_renders_the_version_constant(self):
+        job = ScanJob.objects.create(target='https://example.com/', status='DONE')
+        res = Client().get('/Ana/', {'scan_id': job.id})
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, f'<span class="lilith-brand__version">v{LILITH_VERSION}</span>')
+        self.assertNotContains(res, '>v1.0<')
+
+    def test_templates_do_not_hard_code_a_version(self):
+        templates = [
+            *(pathlib.Path(__file__).resolve().parent / 'templates').rglob('*.html'),
+            *(_REPO_ROOT / 'templates').rglob('*.html'),
+        ]
+        self.assertTrue(templates)
+        for path in templates:
+            with self.subTest(template=path.name):
+                text = path.read_text(encoding='utf-8')
+                self.assertNotRegex(text, r'>\s*v\d+\.\d+(?:\.\d+)?\s*<')
+
+    def test_published_documents_name_the_same_version(self):
+        changelog = (_REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+        self.assertIn(f'## [{LILITH_VERSION}]', changelog)
+        self.assertIn('## [1.0.0]', changelog)           # V1.0.0 geçmişi korunur
+        readme = (_REPO_ROOT / 'README.md').read_text(encoding='utf-8')
+        self.assertIn(LILITH_VERSION, readme)
+        major_minor = '.'.join(LILITH_VERSION.split('.')[:2])
+        security = (_REPO_ROOT / 'SECURITY.md').read_text(encoding='utf-8')
+        self.assertIn(f'{major_minor}.x', security)
