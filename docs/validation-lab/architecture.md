@@ -1,9 +1,9 @@
-# Lilith Validation Lab — Architecture (LAB-1)
+# Lilith Validation Lab — Architecture (LAB-1, LAB-2)
 
 | | |
 |---|---|
-| **Status** | Design only (LAB-1, 2026-12-13). Nothing here is implemented. No containers, dependencies or network-policy changes exist yet |
-| **Branch** | `feature/validation-lab` @ `4f5115a` (= integration after PR #18). Baseline: 606 / 606 tests |
+| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2; uncommitted), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened). No production code change, no container, dependency, payload or scenario. **Real network isolation is NOT verified**: everything so far is in-process logic tested with mocked transport; isolation is first verified by the LAB-5 container checks. LAB-3 has not started |
+| **Branch** | `feature/validation-lab` (LAB-1 committed as `6950245` on top of `4f5115a`). Baseline: 606 tests; after LAB-2 and its closure review: 612 Django tests + 52 harness safety tests |
 | **Governs** | Release-readiness report §9.4 (prerequisites) and acceptance criterion 10 (mandatory Validation Lab) |
 | **Scope** | Validate Lilith **1.1.0's existing behaviour** against isolated, lab-owned targets. No new payloads, detections, scanner capabilities or scan breadth. Passing the lab does **not** extend OWASP coverage beyond the matrix in `docs/roadmap/v1.1-owasp-top10-2025.md` §2.1 |
 
@@ -49,7 +49,7 @@
 | # | Seam | Production change | Fails open or closed on drift | Assessment |
 |---|---|---|---|---|
 | S0 | Settings / env "lab mode" flag | Yes | Open | **Rejected.** It is a general SSRF bypass reachable by configuration, and CLAUDE.md §6 forbids it |
-| S1 | **Harness-side verdict substitution**: inside the isolated harness process only, replace `ssrf_guard.is_blocked_ip` with a strictly narrower allowlist verdict | **None** | **Closed.** A new verdict path that bypasses `is_blocked_ip` still blocks lab IPs, so scans fail loudly | **Chosen** |
+| S1 | **Harness-side verdict substitution**: inside the isolated harness process only, replace `ssrf_guard.is_blocked_ip` with a separate, restricted allowlist verdict (a test policy, not a stricter production policy; §2.2) | **None** | **Closed.** A new verdict path that bypasses `is_blocked_ip` still blocks lab IPs, so scans fail loudly | **Chosen** |
 | S2 | Explicit `NetworkPolicy` object passed to `safe_session`, `connect_validated`, `check_public_address` and 13 scanner constructors (readiness report §9.4 item 3) | About 16 modules of the SSRF surface, plus a new constructor parameter on every scanner | Closed if typed and default-safe | Fallback if review rejects S1. It is larger, it touches every scanner, and `run_full_scan` cannot use it without a new production parameter |
 | S3 | Ambient contextvar policy scope | Small | Closed | Rejected: it does not reach `ports.py`'s internal threads or `run_full_scan`'s executor, and ambient state is harder to audit |
 | S4 | Give lab targets public-looking addresses so the unchanged guard admits them | None | Open | **Rejected.** It squats real address space; if isolation failed, traffic would reach third parties. It also leaves only one layer of defense |
@@ -61,9 +61,9 @@
 
 This deviates from the wording of readiness report §9.4 item 3, which describes an explicit `NetworkPolicy` seam. The intent is kept: code-only, never from configuration, allowlist only, public addresses denied, and production unchanged. S2 is the documented fallback.
 
-**S1 constraints (all mandatory):**
-1. The substitution lives only in `validation_lab/harness/policy.py`. It is applied only by `python -m validation_lab run` **after the preflight isolation checks pass (§4.4)**, and it is restored in `finally`.
-2. The lab verdict is **narrower** than production:
+**S1 constraints (all mandatory; as implemented in LAB-2, see §2.2):**
+1. The substitution lives only in `validation_lab/harness/scope.py` (`LabNetworkScope`; the LAB-1 draft called it `policy.py`). It is applied only in a dedicated `python -m validation_lab` process, **after isolation has been verified (§2.2 C1)**. It is restored only after every worker thread has finished; otherwise the process locks down (§2.2 C6).
+2. The lab verdict is a **separate, restricted test policy** — not a subset of production. It admits exact RFC 1918 lab addresses that production always blocks, and it blocks every public destination that production admits:
    - An address is allowed **only** if it is an exact IPv4 /32 from the manifest's target allowlist.
    - Every allowlisted address must be RFC 1918 private, and none may be the Docker gateway, loopback, link-local, CGNAT, multicast or metadata.
    - Everything else is blocked: **all public addresses**, all IPv6, the honeypot network and the gateway.
@@ -78,6 +78,90 @@ This deviates from the wording of readiness report §9.4 item 3, which describes
    - `validation_lab` is not in `INSTALLED_APPS`;
    - every address-verdict call site in `services/` goes through `is_blocked_ip` (a completeness guard for the seam).
 5. The threat model excludes malicious code inside the Lilith process: such code could patch the guard anyway. S1 defends against configuration, API and accidental misuse, as the existing flag design does.
+
+**Review condition (LAB-2):** an IP allowlist alone is **not** sufficient. The approved boundary must also enforce authorized origins and the endpoint (path and port) scope, reject unauthorized redirects and destinations, keep validated connections and DNS pinning, and wait for every scanner worker thread before restoring the policy. §2.2 shows how each condition is met.
+
+### 2.2 Approved test-only integration boundary (LAB-2, implemented)
+
+Approved decision: S1, extended into a **three-layer lab network scope**. It lives only in `validation_lab/harness/` and changes no production code.
+
+**The lab policy is a separate, restricted test policy. It is not universally stricter than the production SSRF policy.** Production allows public destinations and blocks every private address. The lab policy does the reverse for a handful of endpoints: it allows only the exact RFC 1918 addresses, origins, paths and ports of the authorized manifest targets (which production always blocks), and it blocks everything else, including every destination production allows. Its safety therefore depends on where it runs: only in a dedicated lab process (C2), only after isolation has been attested (C1), and only inside a network that is isolated at OS/container level. That last condition is **not yet verified** (LAB-5); until then no lab traffic may be generated outside mocked transport.
+
+| Layer | What is substituted, for the duration of the scope only | Enforces |
+|---|---|---|
+| **URL scope** | `ssrf_guard.check_url_target`, and the name `safe_http` imported from it. The production check runs **first** (scheme, host, `_BLOCKED_HOSTS`, IP literals through the lab verdict). Then the URL must match an authorized origin, and its path must be inside that origin's scope | **Origins** (scheme + host + effective port must equal a manifest origin of an authorized target; an IP literal matches only if the manifest declares an IP-literal origin). **Endpoint scope** (the path is percent-decoded until stable, dot segments are removed, and backslash or NUL is refused; the result must sit under a declared path prefix on a segment boundary). Userinfo is refused. `SafeSession` calls this before the first request and before **every redirect hop**, and `SSRFGuardAdapter.send` calls it again through `validate_url`. So an unauthorized redirect or destination is refused before any byte is sent, and for a public name before any DNS lookup |
+| **Address verdict** | `ssrf_guard.is_blocked_ip` | Only the exact IPv4 addresses of the **authorized** targets are allowed. Blocked: all public addresses, all IPv6 (including embedded IPv4 forms), honeypots, both gateways, the lab DNS address, and manifest targets that were not authorized for this scope. `resolve_and_validate_host` (every A/AAAA record; one blocked address rejects the host), the pinned urllib3 connection (connects only to the address it just validated), `connect_validated` and `check_public_address` are **unchanged** and use this verdict, so DNS pinning and per-connection revalidation are preserved |
+| **Transport guard** | `socket.socket.connect`, `connect_ex`, `sendto` (and `sendmsg` where it exists) | Only AF_INET with an IPv4 literal, and only declared `(address, port, tcp/udp)` endpoints: authorized origin ports and `raw.tcp` / `raw.udp` ports of the authorized targets, plus the lab DNS on port 53. A denial means something got past the first two layers. It is recorded as a **violation**, raised as `LabEgressDenied` (a BaseException, so scanner `except Exception` blocks cannot hide it) and **always aborts the run**, even if the error is swallowed |
+
+**Conditions and how they are met**
+
+| # | Condition | Implementation |
+|---|---|---|
+| C1 | Fail closed before isolation is verified | `verify_isolation(manifest)` reads the process's own view (`/proc/net/route`, `/proc/net/if_inet6`, `/etc/resolv.conf`, euid). It requires Linux and a non-root user; no default or gatewayed route; only routes inside `lab_subnet` / `forbidden_subnet`, with `lab_subnet` attached; no non-loopback IPv6; exactly the lab DNS as resolver; search domains only `lab.test`. Any read or parse problem is a failure, and on Windows it always fails. The resulting attestation can only be minted by `verify_isolation` (module-private token), and is bound to the manifest digest and the PID, with a 10-minute lifetime. `LabNetworkScope` checks it before installing anything. Controller-side checks (egress capture, honeypot counters, detector validation; §4.4) remain separate and mandatory |
+| C2 | Only in a dedicated lab process | `__main__` must be `validation_lab.__main__` (`python -m validation_lab`). No `runserver`, `test` command, Django test runner, WSGI/ASGI or web-server module may be loaded. Entry is from the main thread with **no other thread alive**. Neither the Django test runner nor `manage.py` can host the scope |
+| C3 | Only manifest-owned targets | `[[target]]` entries: an RFC 1918 IPv4 address inside a `/24`-or-narrower `lab_subnet`, which is not the gateway or the lab DNS; `*.lab.test` host names; explicit-port origins with path prefixes; optional raw ports. Honeypots live in `forbidden_subnet`. Unknown keys, public or IPv6 addresses, broad or overlapping subnets, duplicates and dot-segment paths are refused. A scope names the target ids it authorizes; honeypot or unknown ids are refused |
+| C4 | Keep validated connections and DNS pinning | No production function is replaced except the two policy names above. The pinned connection, the adapter revalidation and the per-hop checks run unchanged, with the narrower verdict |
+| C5 | Authorized origins and endpoint scope, not just an IP allowlist; refuse unauthorized redirects and destinations | URL scope plus transport guard (table above). Redirect tests drive the real `SafeSession` with mocked transport |
+| C6 | All worker threads finish before the policy is restored | On exit, every thread started inside the scope is joined (default 300 s) **while the lab policy is still active**. If any thread is still alive, the patches stay installed, they deny everything (neither the lab policy nor the production policy applies), and the process enters **LOCKDOWN**. `release_lockdown()` succeeds only after those threads have ended. A thread pool inside a worker (as `ports` uses) sees the same policy, because the policy is process-global and not a contextvar |
+| C7 | Exceptions restore the policy | Any exception in the body (including `KeyboardInterrupt` / `SystemExit`) propagates after the threads are joined and the patches restored. A failed install is rolled back. A failed self-test restores and raises `LabAbort`. If any patched name is **replaced** during the scope, the guards are put back and the process locks down |
+| C8 | Seam drift fails closed | Before installing, `_check_seam_integrity` verifies that `safe_http` and `safe_socket` hold `ssrf_guard`'s own functions, that the call chains (`SafeSession.request → _check → check_url_target`, `SSRFGuardAdapter.send → validate_url`, `_new_conn → resolve_and_validate_host`, `connect_validated`, `check_public_address`, and `ssrf_guard`'s verdict calls) still exist, and that nothing is already wrapped. On drift, nothing is installed |
+| C9 | Self-test before use | After installing and before returning: the guards are in place; authorized addresses and origins are allowed; honeypots, gateways, the lab DNS, unauthorized targets, metadata, loopback and public IPv4/IPv6 are refused at every layer; declared endpoints are accepted. Any failure restores everything and aborts |
+| C11 | No connection reused across the boundary | Entry is refused while any IPv4/IPv6 `socket.socket` is open in the process (found through the GC), so no connection made under the production policy can be used under the lab policy. On exit, after the threads are joined, every IPv4/IPv6 socket still open is closed **before** the policy is restored. If one cannot be closed, the process locks down. HTTP keep-alive is also re-validated by Lilith itself: `SSRFGuardAdapter.send` checks every request against the policy in force (URL, DNS, verdict) before a pooled connection is used. Tests cover both directions |
+| C10 | No activation from production | No setting, environment variable, API field, route or scanner entry point exists. `ValidationLabSeparationTest` (Tarama suite) proves: production never names `validation_lab`; no production module rebinds the policy names or patches sockets; IP classification happens only in `ssrf_guard`; the seam's bound names and call chains; no lab marker in settings, routes, views, orchestrator, `scan_runner` or the SSRF modules; the only environment variables read are `DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, `DJANGO_ALLOWED_HOSTS`; the lab addresses stay blocked in production |
+
+**Entry point.** `python -m validation_lab preflight <manifest> <target-id>…` validates the manifest, verifies isolation, enters and leaves the scope (seam check and self-test), and scans nothing. Exit codes: 0 passed, 2 refused, 3 aborted. Scenario execution (`run`) arrives with LAB-3 and later.
+
+**Operational consequence.** Every endpoint a scenario touches must be declared. A `DEFAULT_PIPELINE` run includes the `ports` scanner, whose fixed port list must therefore appear in the target's `raw.tcp`; otherwise the transport guard denies the first undeclared port and the run aborts (fail closed, by design).
+
+**Residual limitations** (also in §12):
+- System-resolver lookups (`getaddrinfo`, `gethostbyname`, `gethostbyaddr`) run inside libc and are not visible to the transport guard. They are bounded by the attested resolver configuration and by network isolation.
+- The transport guard covers Python `socket.socket` methods. Code calling `_socket` directly, C extensions, or subprocesses are outside it. Container isolation is the primary boundary; the in-process layers are defense in depth.
+- In-process code could undo any guard (threat-model assumption 5); tampering during a scope is detected at exit and causes LOCKDOWN, not prevented.
+- A socket connected before the scope cannot be reused inside it: entry is refused while any IPv4/IPv6 `socket.socket` is open (C11). Bare `_socket.socket` objects are not GC-tracked and are not seen by that check.
+- The query string is not scoped; only scheme, host, port and path are.
+- The isolation attestation is a point-in-time check of the process's own view. It does not replace the controller's egress capture and honeypot checks.
+- **Real isolation is unverified.** All LAB-2 evidence is from in-process logic with mocked transport on the operator's Windows host. Nothing has shown yet that the planned container networks have no egress; that is LAB-5's job, and it must pass before any lab traffic or scan is generated.
+
+### 2.3 LAB-2 safety closure: unintended TCP connection attempt and test containment
+
+**What happened (2026-12-13, during LAB-2 development, operator's Windows host).** To check that the harness tests detect a broken harness, I ran manual mutation runs on the host: a temporary edit to `scope.py`, the harness test run, then the file restored. In mutation M1 (`_join_scope_threads()` replaced by "no lingering threads"), one test thread made **one real TCP connection attempt to `10.77.0.10:80`**. That is the illustrative fixture address, a private RFC 1918 address. It failed with `TimeoutError [WinError 10060]`.
+
+**Root cause (a chain; every link was in test code or the test procedure, none in the harness design):**
+1. M1 made the scope restore the policy without waiting for its worker threads.
+2. `test_lingering_worker_locks_down_instead_of_restoring` released its worker with `release.set()` in the **test body**, after an assertion. When the mutation made that assertion fail, the body stopped before the release.
+3. The worker was a non-daemon thread waiting up to 10 s. The run went on, and `tearDownModule` **removed the network tripwires** (`remove_tripwires()` stopped the patches and restored the real socket methods).
+4. When the wait timed out, the worker ran its remaining steps. It recorded the verdict and URL-check results, which did not gate the next step. It then called `socket.socket().connect(("10.77.0.10", 80))` directly, outside Lilith's SSRF layer. With the tripwires gone, that reached the real OS stack. The address is an IP literal, so no DNS query was made.
+5. Contributing factors:
+   - the test contained a real `connect()` to a routable private address, as part of its assertion logic;
+   - the test process had no non-removable, OS-call-level blocker;
+   - the run's output was truncated to its last line, so the thread's traceback was the only signal.
+
+**Observed impact.**
+- **One** outbound TCP connection attempt from the operator's host to `10.77.0.10:80`, routed by the host's normal routing (no route specific to that address, so the default gateway or a matching LAN/VPN route).
+- No TCP handshake completed: Windows reported a connect timeout, so no SYN-ACK was received. **No application data was sent** (no HTTP request).
+- No DNS query.
+- No other process, scan or target was involved.
+- The other mutation runs (M2–M8) and every normal run were analysed: in each, the thread-releasing code ran while the tripwires were still installed, and no thread traceback followed the test summary. No other real connection attempt is known.
+
+**Remediation.**
+1. Test threads are released and joined in `addCleanup`, registered before the thread starts, so failure paths release them too (done during LAB-2).
+2. The tripwires are **never removed** in the harness test process. `remove_tripwires()` is gone. `tearDownModule` only checks that every test thread has finished (`assert_test_threads_finished`); if one is still alive the run fails and the blockers stay in place.
+3. A **permanent C-level blocker**: a `sys.addaudithook` hook (which cannot be removed) raises before every `socket.connect` / `connect_ex`, `sendto`, `sendmsg`, `getaddrinfo`, `gethostbyname`, `gethostbyaddr` and `getnameinfo` system call. It also covers `_socket` used directly and threads that outlive a test, a module or the run. It is installed when `validation_lab.tests` is imported, before any test module.
+4. Child processes started by tests run `_support.BOOTSTRAP` first, which installs the same blockers.
+5. The test fixture's scope reset (`_reset_scope_state`) refuses to remove lab guards while a test thread is alive (fail closed). It closes leftover IPv4/IPv6 sockets before restoring.
+6. Harness: no socket crosses the scope boundary (§2.2 C11).
+7. **Rule:** deliberately broken network-policy mutation runs are **not** repeated on a developer host. They may only run inside an environment whose OS/container-level network isolation has been verified independently (LAB-5: no route, egress capture showing zero packets, honeypot), and never with a removable blocker as the only protection.
+
+**Verification (closure review, mocked transport only, no mutation runs).**
+- The harness suite (52 tests) ran with the audit hook recording blocked events. The only blocked events were the 7 synthetic `sys.audit` calls of the audit-hook test, so no real socket or resolver call was attempted, and no thread was alive at the end.
+- The production suite (612 tests) ran under an outer audit-hook blocker: zero C-level network events and zero threads alive after the suite. Its own background threads are mocked or run synchronously, and its thread pools are joined by `with` blocks.
+- The production suite's `tearDownModule` still removes its tripwires at module end. Nothing in it outlives its tests today, but it has no permanent blocker. Adding one is a test-infrastructure change left for an approved step, not made here.
+
+**Residual uncertainty.**
+- No packet capture was running. The number of SYN retransmissions (Windows defaults to 2 retries, so up to 3 SYNs in about 21 s), the egress interface, and whether any device on the path logged the attempt cannot be established.
+- Whether `10.77.0.10` exists on any network reachable from the host is unknown. The timeout only shows that no SYN-ACK came back. As instructed, the address was not contacted again to find out.
+- The "no other attempt" conclusion rests on code-path analysis and the captured output (which was truncated to its last line for M2–M8), not on a capture.
+- The audit hook covers CPython socket calls. It does not cover native code that issues system calls without raising audit events, or other processes. That is the reason real isolation (LAB-5) remains a precondition.
 
 ---
 
@@ -517,16 +601,22 @@ The report states what was validated **within** coverage-matrix §2.1 and lists 
 
 ## 10. Proposed repository structure
 
+Status after LAB-2: the files marked **(LAB-2)** exist; the rest are planned.
+
 ```
 validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (source-scan boundary)
 ├── README.md                       # how to run; isolation warnings; authorized lab only
-├── __main__.py                     # `python -m validation_lab run|selftest` — harness container only
+├── __main__.py                     # (LAB-2) `python -m validation_lab preflight` — harness container only; `run` from LAB-3
 ├── harness/
-│   ├── preflight.py                # §4.4 step 3; refuses to run outside the lab
-│   ├── policy.py                   # S1 verdict substitution (the ONLY place), self-test, restore
+│   ├── errors.py                   # (LAB-2) refusal / abort types (LabEgressDenied, LabAbort are BaseException)
+│   ├── manifest.py                 # (LAB-2) network section: tomllib loader + strict validator; scenarios in LAB-3
+│   ├── isolation.py                # (LAB-2) in-process isolation verification + attestation (§2.2 C1)
+│   ├── process.py                  # (LAB-2) dedicated-process guard (§2.2 C2)
+│   ├── scope.py                    # (LAB-2) LabNetworkScope: the ONLY policy substitution, self-test, join, lockdown
+│   ├── _lilith.py                  # (LAB-2) imports the three Lilith network modules (nothing else)
+│   ├── preflight.py                # §4.4 step 3 orchestration (runtime versions, conformance); LAB-5
 │   ├── runner.py                   # modes (§4.3); scanner-set drift check vs orchestrator
 │   ├── persistence.py              # throwaway test DB, _run_in_background, API read via test Client
-│   ├── manifest.py                 # tomllib loader + validator
 │   ├── classify.py                 # §6.4
 │   ├── normalize.py                # §7.3
 │   ├── canary.py                   # canary generation + artifact scan
@@ -544,7 +634,10 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
 │   ├── docker-compose.lab.yml
 │   ├── images.lock                 # service → image@sha256 (pinned in LAB-4/LAB-7)
 │   └── resolv.conf                 # nameserver <lab-dns>
-└── tests/                          # L2 offline unit tests (own tripwire; not Django tests)
+└── tests/                          # (LAB-2) L2 offline safety tests (own tripwire; not Django tests)
+    ├── _support.py                 #   fake DNS table, socket tripwires (TransportReached / NetworkAccessAttempted)
+    ├── fixtures/network.toml       #   illustrative network manifest
+    └── test_harness_safety.py      #   52 tests: `python -m unittest discover -s validation_lab/tests -t .`
 docs/validation-lab/architecture.md # this document
 ```
 
@@ -558,8 +651,8 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 
 | Step | Content | Exit criteria |
 |---|---|---|
-| **LAB-2** | L1 seam guard tests in `Tarama/tests.py`; `validation_lab/harness/policy.py` (S1) plus L2 tests for it. No production code change | 606 + new tests ×3 PASS; existing SSRF tests untouched |
-| **LAB-3** | Manifest schema and validator, classification, normalization, canary and report modules, with L2 tests (offline) | §6.4 table fully covered; schema rejects unsafe manifests |
+| **LAB-2** ✅ (uncommitted) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
+| **LAB-3** | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline) | §6.4 table fully covered; schema rejects unsafe manifests |
 | **LAB-4** | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, compose file, `images.lock` (real digests), L3 conformance client | Static review; compose config passes `docker compose config`; fixtures never execute input |
 | **LAB-5** | Isolation dry run with **no Lilith scans**: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour on the operator's Docker (Desktop/WSL2) | LAB-AC-1, -2, -3 and -13 pass with zero scans; an empirical note on T2/T3 |
 | **LAB-6** | LVT scenarios (§5.1–§5.9, §5.10 LVT part): first run, manifest freeze v1.0.0 | All LVT rows classified; the freeze follows §6.4 and T10 |
@@ -573,6 +666,13 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | Risk / limitation | Effect | Mitigation / disposition |
 |---|---|---|
 | S1 monkeypatches a private function | A refactor could change the verdict path | Fails closed (lab blocked, scans fail loudly); the L1 completeness guard; harness self-test; S2 is the fallback |
+| The seam checks pin names and call structure, not semantics | A production change that keeps the calls but bypasses their result (e.g. `if False and is_blocked_ip(...)`) passes the seam check | Production SSRF behaviour tests (`SSRFGuardTest`, `SsrfPolicyRangeTest`, …) catch it; the transport guard still denies undeclared endpoints at socket level |
+| libc resolver, `_socket`, C extensions and subprocesses are outside the in-process transport guard | DNS-only or non-Python egress would not be seen by the harness | Attested resolver configuration; network isolation; controller egress capture and honeypot (§4.4) remain mandatory |
+| A worker thread that never ends | The policy cannot be restored | LOCKDOWN: everything is denied until the thread ends; the run is INVALID |
+| The lab policy is a different policy, not a stricter one (§2.2) | Outside an isolated network, it would allow traffic to private lab addresses that production blocks | Dedicated process, attestation and LAB-5 isolation verification are preconditions; never used elsewhere |
+| Test-process egress (the §2.3 incident) | A test or a lingering thread reaches the real network | Permanent audit-hook blocker plus tripwires that are never removed; threads joined in cleanup; no mutation runs on a host without verified isolation |
+| Real isolation not yet verified | LAB-2 evidence is mocked-transport only | LAB-5 must pass before any lab traffic is generated |
+| Every touched endpoint must be declared (ports scanner included) | An incomplete manifest aborts the run | Intended (fail closed); LAB-3 manifest tooling can generate the `ports` list from the scanner |
 | Docker Desktop on Windows (WSL2 VM) differs from Linux Docker in internal-network, embedded-DNS and gateway behaviour | Isolation assumptions may not hold | LAB-5 verifies them empirically before any scan; independent layers (policy and capture) |
 | Embedded DNS (`127.0.0.11`) may forward external names | DNS-only leak | Read-only bind-mounted `resolv.conf`; lab DNS non-recursive; preflight and query-log check |
 | Lab CA added to the harness trust store | Not identical to production trust | Recorded in `environment_deltas`; verification is never disabled; untrusted-chain scenarios (TL-05, TL-06) keep real failure behaviour |
