@@ -15,6 +15,7 @@ from .services.evidence_redaction import redact_sensitive_url
 from .services.ssrf_guard import PUBLIC_INVALID_URL_MESSAGE, SSRFError, validate_url
 from .services.scan_runner import start_scan
 from .models import ScanJob
+from .version import __version__ as LILITH_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,7 @@ def Ana(request):
         "scan_id": job.id,
         # Kalıcı (zaten güvenli) hedeften; P0-2 öncesi ham kayıtlar için yeniden redakte edilir
         "target_display_url": redact_sensitive_url(job.target),
+        "lilith_version": LILITH_VERSION,
     })
 
 

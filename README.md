@@ -13,95 +13,117 @@ The author assumes no responsibility for misuse of the software or for actions p
 Lilith is intended to support security awareness, vulnerability research, and secure software development.
 
 
-**Web Security Assessment Framework**
+**Application Security Validation — local, evidence-first**
 
-Lilith is an open-source web security assessment framework designed for authorized security testing, research, and education. It focuses on evidence-aware findings, confidence-aware reporting, false-positive reduction, and clear OWASP/CWE/MITRE classification.
+Lilith is an open-source web security assessment framework for authorized security testing, research, and education. It focuses on evidence-aware findings, confidence-aware reporting, false-positive reduction, and clear OWASP/CWE/MITRE classification.
 
-`Python 3.15.2` · `Django 6.1.3` · `License: MIT`
+`Version 1.1.0 (release candidate — not released)` · `Python 3.15.2` · `Django 6.1.3` · `License: MIT`
 
-<sub>V1.0.0 baseline (historical): Python 3.12 · Django 5.0.4 · 185 tests.</sub>
+> **Release status.** 1.1.0 is a release candidate, not a published release. The **Validation Lab** is a mandatory release gate and has not been run yet: the scanners have been verified only by the network-isolated automated test suite, not against real lab targets. Lilith is **not production-ready**, has not had a third-party security audit, and does **not** provide full OWASP Top 10 coverage. See [CHANGELOG.md](CHANGELOG.md).
+
+<sub>V1.0.0 (historical): Python 3.12 · Django 5.0.4 · 185 tests.</sub>
 
 ## Overview
 
-Lilith runs a set of modular scanners against a single authorized target and aggregates their results into a unified, evidence-backed report. Rather than maximizing the raw number of findings, Lilith is built around distinguishing what was *observed* from what was *confirmed*, and reporting each finding with an explicit severity, confidence level, and operational status.
+Lilith runs a set of modular scanners against a single authorized target and aggregates their results into one evidence-backed report. Rather than maximizing the raw number of findings, it separates what was *observed* from what was *confirmed*, and reports each finding with an explicit severity, confidence level and status.
 
-Scans run asynchronously through a small Django backend, and results are reviewed in a browser-based dashboard.
+Scans run asynchronously in a small, local Django application, and results are reviewed in a browser dashboard.
 
 ## Key Principles
 
-Lilith's reporting model is built on a small set of consistent principles:
-
 - **Accuracy over quantity.** A shorter list of well-supported findings is more useful than a long list of noisy ones.
-- **Evidence over assumption.** A finding is only reported with the observed evidence that led to it — not because a pattern merely looks suspicious.
-- **Confidence is not severity.** How strongly the evidence supports a finding is tracked separately from how serious that finding would be if true.
-- **Potential is not confirmed.** Findings are only marked `CONFIRMED` when the available evidence justifies it; everything else is reported as `POTENTIAL`, `MANUAL_REVIEW`, or `INFORMATIONAL`.
-- **An open port is not a vulnerability.** Discovery and exploitability are different claims, and Lilith does not conflate them.
-- **A detected pattern is not a confirmed exploit.** Signature or heuristic matches are reported as indicators, not proof.
-- **A missing header is not automatically high risk.** Header findings are scored based on realistic impact, not on the mere absence of a control.
-- **Modern security guidance is preferred over deprecated controls** when the two disagree.
-- **CWE/OWASP mapping is preferred over forcing a MITRE ATT&CK mapping** that would not add real context.
-- **False-positive reduction is prioritized over aggressive detection.** Lilith would rather stay quiet than mislead.
+- **Evidence over assumption.** A finding is reported with the observed evidence that led to it, not because a pattern merely looks suspicious.
+- **Confidence is not severity.** How strongly the evidence supports a finding is tracked separately from how serious it would be if true.
+- **Potential is not confirmed.** `CONFIRMED` is used only when the evidence justifies it; everything else is `POTENTIAL`, `MANUAL_REVIEW` or `INFORMATIONAL`.
+- **Not assessed is not secure.** A check that did not run, could not finish or was out of scope is reported as such, never as `SECURE`.
+- **An open port is not a vulnerability.** Discovery and exploitability are different claims.
+- **A missing header is not automatically high risk.** Header findings are scored on realistic impact.
+- **CWE/OWASP mapping is preferred over forcing a MITRE ATT&CK mapping** that adds no real context.
+- **Production safety by design.** Default scans send no active injection payloads and no authentication attempts.
 
-## Features
+## Default assessment behavior
 
-### Web Application
+A default scan (the only kind the UI and API can start) is **passive for injection and authentication** but still sends requests to the target. It is not risk-free.
 
-- SQL Injection
-- Cross-Site Scripting (XSS)
-- OS Command Injection
-- NoSQL Injection
-- Access Control checks
-- Authentication checks
-- Software Integrity checks
-- Error / Information Disclosure
-- CMS / Technology Detection
+| Area | What a default scan does | What it does **not** do |
+|---|---|---|
+| SQL / XSS / OS command / NoSQL injection | Requests the target page once; counts forms; static DOM-XSS source/sink analysis | **Sends no injection payloads**: no form submissions (GET forms included), URL-parameter, JSON-body or request-header probes. Each skipped surface is reported as `NOT_ASSESSED`; blind time-based SQL/command and stored XSS as `NOT_EXECUTED` |
+| Authentication | Login discovery (target + 11 paths), login page / form action over HTTP, password autocomplete, CAPTCHA presence | **No login attempts**: the rate-limit and default-credential tests are not executed (`NOT_EXECUTED`). Credential forms and JSON auth endpoints are never sent injection payloads |
+| TLS | One handshake: negotiated protocol and cipher (INFORMATIONAL, `NEGOTIATED`); certificate validation with strict X.509 verification; HTTPS availability for `http://` targets | **Legacy protocol (TLS 1.0/1.1, SSLv3) and weak-cipher acceptance is not assessed** (`NOT_ASSESSED` note on every scan) |
+| Headers, cookies, CORS, methods | One response's security headers and cookie flags; CORS with a synthetic origin; `OPTIONS` and a `TRACE` request | — |
+| Path probes (CMS, sensitive files, admin paths, manifests, logs, monitoring endpoints, directory listing) | `GET` requests to fixed path lists. CMS, integrity and monitoring-endpoint probes are compared with a soft-404 baseline; directory listing requires a server listing marker. CMS probes do not follow redirects off the target origin | No crawling; no content outside the fixed lists |
+| Error disclosure | Three error-trigger requests (a missing path, a traversal-style path, a `'` in a query parameter) | Never reports `SECURE`; no evidence means `NO_EVIDENCE_IN_TESTED_SCOPE`, `PARTIAL` or `INCOMPLETE` |
+| Ports | TCP connections to 19 fixed ports with a short banner read (`HEAD` on HTTP ports, Redis `PING`) | An open port alone is not a vulnerability |
+| DNS / e-mail | A/AAAA/NS/MX/SPF/DMARC/DKIM lookups for the exact host; an AXFR attempt to up to 3 nameservers | No organizational-domain discovery; absence at the host is only an observation |
 
-### Network / Protocol
+Active injection probes, blind timing probes, stored-XSS probes and active authentication tests exist only for the future Validation Lab. They can be enabled **only in code** (constructor flags or an `ActiveAuthAuthorization` object). No UI field, API field, Django setting or environment variable can enable them, and tests enforce this.
 
-- Port Discovery
-- TLS / SSL assessment
-- DNS security checks
+## Reading results
 
-### HTTP
+| Status / outcome | Meaning |
+|---|---|
+| `CONFIRMED` | The evidence supports the finding with the detection method used |
+| `POTENTIAL` / `MANUAL_REVIEW` | An indicator that needs human verification |
+| `SECURE` | A control was actually observed (for example, a present header or an explicit DNS REFUSED from one nameserver) |
+| `INFORMATIONAL` | An observation or a note about scope; never counted as a vulnerability |
+| `Sonuç: NOT_ASSESSED` / `NOT_EXECUTED` | The surface or technique was not tested |
+| `Sonuç: INCOMPLETE` / `PARTIAL` / `BLOCKED` / `ERROR` | The check started but could not finish (network, TLS, timeout, WAF or rate-limit response, scanner error) |
+| `Sonuç: NO_EVIDENCE_IN_TESTED_SCOPE` | Nothing was found in the limited scope that was tested |
 
-- HTTP Security Headers
+**`NOT_ASSESSED`, `NOT_EXECUTED`, `INCOMPLETE`, `PARTIAL` and `NO_EVIDENCE_IN_TESTED_SCOPE` do not mean `SECURE`.** A scanner error ("Tarama hatası") is an `INFO` / `INFORMATIONAL` assessment failure, not a vulnerability.
 
-Lilith reports *indicators* of these issues with explicit confidence and status metadata. It does not perform exploitation, and it only marks a finding as `CONFIRMED` where its detection method actually supports that conclusion (for example, reproducible time-based injection behavior). Most findings are intentionally reported as `POTENTIAL` or `MANUAL_REVIEW` pending human verification.
+**Historical findings may reflect older classification rules.** Scans stored by earlier versions are not reclassified: they keep OWASP 2021 labels and V1.0-era statuses (for example MEDIUM/CONFIRMED "SPF/DMARC kaydı eksik", SECURE "Hata sayfaları bilgi sızdırmıyor", or an aggregate zone-transfer SECURE). Only legacy MEDIUM scan errors and the legacy "XSS zafiyeti bulunamadı" note are normalized when displayed. Re-scan to get V1.1 semantics.
+
+## Scanner capabilities
+
+| Scanner | Default-scan capability | Lab-only (code flag) |
+|---|---|---|
+| `sql` | Form discovery; skipped-surface notes | Error-based, boolean, UNION, second-order, JSON, URL-parameter and time-based probes |
+| `xss` | Static DOM-XSS source/sink analysis (`POTENTIAL` / `MANUAL_REVIEW`) | Reflected (forms, URL parameters, headers) and stored probes, within 3 forms × 3 fields and 100 requests |
+| `cmd` | Form discovery; skipped-surface notes | Structured-output, shell-error and time-based probes |
+| `nosql` | Form discovery; skipped-surface notes | Error, operator/boolean and JSON probes (never `CONFIRMED`) |
+| `auth` | Passive login checks | Rate-limit probe (≤ 5) and ≤ 5 default credential pairs, origin-bound |
+| `headers` | Security headers, HSTS/CSP/XCTO quality, version-leak headers | — |
+| `access_control` | CORS wildcard/reflection, cookie flags, `OPTIONS`/`TRACE`, directory listing | — |
+| `cms` | CMS/technology detection, version files, sensitive files (content-verified), admin paths | — |
+| `integrity` | SRI on third-party script/style, inline script without CSP, exposed manifests and logs | — |
+| `error_disclosure` | Stack trace / debug-mode disclosure, monitoring and API-doc endpoints | — |
+| `ssl` | Negotiated parameters (observation), certificate classification by OpenSSL verify code | — |
+| `ports` | 19 fixed TCP ports, cleartext FTP/Telnet, unauthenticated Redis | — |
+| `dns` | Records, SPF/DMARC/DKIM at the exact host, per-nameserver AXFR | — |
+
+OWASP Top 10:2025 coverage is **partial and uneven**. No category is fully covered; A03, A06 and A09 are not assessed. The per-category matrix, which separates default coverage from lab-only capability, is in [docs/roadmap/v1.1-owasp-top10-2025.md](docs/roadmap/v1.1-owasp-top10-2025.md#21-summary-current-v110-release-candidate).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A[Browser / jQuery frontend] --> B[Django views / API]
+    A[Browser / jQuery dashboard] --> B[Django views / API]
     B --> C[Scan runner / orchestrator]
     C --> D[scanners/]
-    C --> E[SSRF Guard]
-    D --> F[(ScanJob / ScanFinding)]
-    E --> C
+    D --> E[SafeSession / safe_socket - SSRF guard]
+    E --> T[(Authorized target)]
+    D --> F[(ScanJob / ScanFinding - SQLite)]
     F --> G[JSON results]
     G --> H[Dashboard / Findings UI]
 ```
 
-- **Django views/API** accept a target URL, validate it, and expose a small JSON API for starting scans and polling their status.
-- **SSRF Guard** validates every scan target before any request is made, rejecting private/internal/metadata addresses and unsupported schemes.
-- **Scan runner / orchestrator** starts each scanner concurrently against the target and isolates individual scanner failures so that one scanner's error does not drop the rest of the scan's results.
-- **Scanners** are independent modules built on a shared `Scanner` base abstraction, each producing a list of `Finding` objects for its area (injection, headers, TLS, DNS, etc.).
-- **ScanJob / ScanFinding** persist the scan's status and findings so results survive the async polling cycle.
-- **Dashboard / Findings UI** is a server-rendered Django template with jQuery-driven AJAX polling — no separate frontend framework or build step.
+- **Django views/API** accept a target URL in a `POST` body, validate it, and expose a small JSON API for starting scans and polling status. Rejected targets get fixed messages.
+- **SSRF guard** runs on **every outbound connection**, not only at the API: every redirect hop, form action and raw socket is checked, all A/AAAA records must be public, and the connection is pinned to the validated IP.
+- **Orchestrator** runs the scanners concurrently and isolates failures, so one scanner's error does not drop the others' results.
+- **Scanners** are independent modules on a shared base, each producing `Finding` objects.
+- **Evidence redaction** removes credentials, tokens and URL secrets before evidence is truncated, stored, served or logged.
+- **ScanJob / ScanFinding** persist results locally in SQLite.
 
-## Finding Model
-
-Every finding Lilith reports carries three independent pieces of metadata, deliberately kept separate:
+## Finding model
 
 | Field | Meaning | Values |
 |---|---|---|
-| **Severity** | The potential impact *if the finding is real*. | `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
-| **Confidence** | How strongly the available evidence supports the finding. | `LOW`, `MEDIUM`, `HIGH` |
-| **Status** | How the finding should be interpreted operationally. | `CONFIRMED`, `POTENTIAL`, `INFORMATIONAL`, `SECURE`, `MANUAL_REVIEW` |
+| **Severity** | The potential impact *if the finding is real* | `INFO`, `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
+| **Confidence** | How strongly the evidence supports the finding | `LOW`, `MEDIUM`, `HIGH` |
+| **Status** | How to interpret the finding operationally | `CONFIRMED`, `POTENTIAL`, `MANUAL_REVIEW`, `INFORMATIONAL`, `SECURE` |
 
-A finding can be high severity with low confidence (a serious issue that needs manual verification), or low severity with high confidence (a minor issue that is well-evidenced). Collapsing these into a single score would hide that distinction — Lilith keeps them separate so each can be reasoned about on its own.
-
-Findings may also include OWASP and CWE classification, and a MITRE ATT&CK reference when one adds meaningful context. MITRE ATT&CK is not forced onto findings where it would not — it is omitted rather than mapped arbitrarily.
+Findings may carry an OWASP Top 10:2025 label (`Axx:2025 - …`), a CWE, and a MITRE ATT&CK reference when it adds context. OWASP labels are mapped per finding, not per scanner name; technology discovery, reachability-only results, SPF/DMARC/AXFR and scope notes have no OWASP label. Findings are ordered by risk (CRITICAL → INFO).
 
 ## Installation
 
@@ -110,79 +132,90 @@ Findings may also include OWASP and CWE classification, and a MITRE ATT&CK refer
 | Component | Validated version | Notes |
 |---|---|---|
 | Python | **3.15.2** (see `.python-version`) | Supported stable release. Prerelease and end-of-life interpreters are not supported |
-| Django | **6.1.3** | Officially supports Python 3.12–3.15 (3.15 as of 6.1.3) |
+| Django | **6.1.3** | Supports Python 3.12–3.15 (3.15 as of 6.1.3) |
 | SQLite | ≥ 3.37 (bundled with Python; 3.53.4 validated) | Django 6.1 minimum |
 | OpenSSL | Bundled with Python (3.5.9 validated) | Default TLS minimum 1.2 |
 
-`requirements.txt` pins every runtime dependency, including transitive ones, to an exact version. `urllib3` is pinned on purpose because Lilith's SSRF-enforcing HTTP session depends on its internals. Development tools such as `pip-audit` are not part of the runtime requirements; install them in a separate environment.
+`requirements.txt` pins every runtime dependency, including transitive ones, to an exact version. `urllib3` is pinned on purpose: Lilith's SSRF-enforcing HTTP session depends on its internals. Development tools such as `pip-audit` are not runtime requirements; run them in a separate environment.
 
-Since Python 3.13, certificate verification is stricter by default (`VERIFY_X509_STRICT`). Certificates that violate RFC 5280 but are accepted by browsers can fail verification. Lilith keeps this strict verification enabled.
+Since Python 3.13, certificate verification is stricter (`VERIFY_X509_STRICT`). Certificates that violate RFC 5280 but are accepted by browsers can fail verification. Lilith keeps strict verification on and never retries with verification disabled; HTTP scanners report such a target as an `INCOMPLETE` assessment, and the TLS scanner as a LOW strict-profile finding.
 
-### Windows (PowerShell)
+### Clean virtual environment — Windows (PowerShell)
 
 ```powershell
 py -3.15 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python -m pip check
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
 Copy-Item .env.example .env
-python ZafiyetTaramasi/manage.py migrate
-python ZafiyetTaramasi/manage.py runserver --insecure
+.\.venv\Scripts\python.exe ZafiyetTaramasi/manage.py migrate
+.\.venv\Scripts\python.exe ZafiyetTaramasi/manage.py check
+.\.venv\Scripts\python.exe ZafiyetTaramasi/manage.py runserver 127.0.0.1:8000 --insecure
 ```
 
-### Unix / macOS
+### Clean virtual environment — Unix / macOS
 
 ```bash
 python3.15 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python -m pip check
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
 cp .env.example .env
-python ZafiyetTaramasi/manage.py migrate
-python ZafiyetTaramasi/manage.py runserver --insecure
+.venv/bin/python ZafiyetTaramasi/manage.py migrate
+.venv/bin/python ZafiyetTaramasi/manage.py check
+.venv/bin/python ZafiyetTaramasi/manage.py runserver 127.0.0.1:8000 --insecure
 ```
 
 Then open **http://127.0.0.1:8000/**.
 
-`DEBUG` is off by default. Django's development server serves static files (the stylesheet) only in `DEBUG` mode unless `--insecure` is passed. Despite its name, `--insecure` only lets this local development server serve static files; it does not disable any security control. Alternatively, opt in to development mode with `DJANGO_DEBUG=True` in `.env`, local use only. `runserver` listens on `127.0.0.1` by default; do not bind it to `0.0.0.0`.
+Calling the venv's `python` directly (`python -m pip`) keeps working if the repository folder is moved. A venv's `activate` scripts and console launchers (`pip.exe`, `django-admin.exe`) embed the absolute path at creation time; after moving the folder, recreate the venv.
 
-This setup is intended for local, development, and educational use. It has not been hardened for, and should not be treated as ready for, a public production deployment.
+`DEBUG` is off by default. Django's development server serves static files (the stylesheet) only in `DEBUG` mode unless `--insecure` is passed. Despite its name, `--insecure` only lets the local development server serve static files; it does not disable any security control. Alternatively, set `DJANGO_DEBUG=True` in `.env` for local development only.
+
+### Local-only deployment requirements
+
+Lilith is a **single-user, local** tool with **no authentication or authorization**: anyone who can reach its HTTP port can start scans and read every stored result.
+
+- Bind to loopback only (`127.0.0.1:8000`). Never bind to `0.0.0.0` or expose the port through a proxy, tunnel or port forward.
+- Keep `DJANGO_ALLOWED_HOSTS` at its loopback default. Wildcards are refused at start-up.
+- Use Django's development server only on your own machine; it is not a production server.
+- Scan results can contain sensitive findings about authorized targets. Protect `ZafiyetTaramasi/db.sqlite3` and do not commit it.
+
+Remote or multi-user deployment is **not supported** in 1.1.0. It would require authentication, authorization, TLS (the four `check --deploy` HTTPS warnings W004/W008/W012/W016 are left open on purpose for local HTTP), a reverse proxy configured for trusted forwarded headers, and network access controls. See [SECURITY.md](SECURITY.md).
+
+### Environment variables
+
+`.env.example` documents every variable the application reads. Copy it to `.env` and never commit `.env` itself. Every variable is optional; when one is absent or empty, Lilith uses the secure default.
+
+| Variable | Default when unset | Purpose |
+|---|---|---|
+| `DJANGO_SECRET_KEY` | Random key generated at each start (`/admin` sessions do not survive a restart) | Django's signing key. Set a strong value for persistent sessions or any multi-process use. Published example values are never used: Lilith replaces them with a random key and reports system check warning `lilith.W001` |
+| `DJANGO_DEBUG` | `False` | Development mode, enabled only by an explicit `True`. It shows tracebacks and settings, so use it for local development only. It never relaxes host validation |
+| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated, explicit host names. Wildcards (`*`, `.example.com`) are refused at start-up. Other `Host` headers get `400`, which blocks DNS-rebinding access to scan results |
+
+No variable, setting or API field enables active probes or relaxes the SSRF guard.
 
 ### Upgrading and rollback
 
 Create a **new** virtual environment for each runtime or dependency upgrade, and keep the previous one until the new one is validated:
 
-1. Create a new venv with the target Python and run `pip install -r requirements.txt`, then `python -m pip check`.
+1. Create a new venv with the target Python, run `python -m pip install -r requirements.txt`, then `python -m pip check`.
 2. Run `manage.py check`, `manage.py makemigrations --check --dry-run` and the full test suite (three consecutive passes).
 3. Check migrations against a **copy** of `db.sqlite3`, never the original.
 
-To roll back, activate the previous virtual environment and restore the previous `requirements.txt` from git (`git checkout <previous-commit> -- requirements.txt`). The schema did not change in this upgrade, so the database works with both environments.
-
-Use a rollback environment only temporarily: the V1.0 runtime (Django 5.0.4, end of life) has known security advisories.
-
-### Environment Variables
-
-`.env.example` documents every variable the application reads. Copy it to `.env` and adjust as needed — never commit `.env` itself. Every variable is optional: when a variable is absent or empty, Lilith uses the secure default.
-
-| Variable | Default when unset | Purpose |
-|---|---|---|
-| `DJANGO_SECRET_KEY` | Random key generated at each start (sessions such as `/admin` logins do not survive a restart) | Django's signing key. Set a strong value for persistent sessions or any multi-process use. Published example values are never used: Lilith replaces them with a random key and reports system check warning `lilith.W001` |
-| `DJANGO_DEBUG` | `False` | Development mode, enabled only by explicit opt-in (`True`). It shows tracebacks and settings, so use it for local development only. It never relaxes host validation |
-| `DJANGO_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated, explicit host names. Wildcards (`*`, `.example.com`) are refused at start-up. Requests with any other `Host` header get `400`, which blocks DNS-rebinding access to scan results |
+To roll back, use the previous virtual environment and restore the previous `requirements.txt` from git. 1.1.0 has no schema migration, so the database works with both. Use a rollback environment only temporarily: the V1.0 runtime (Django 5.0.4, end of life) has known security advisories.
 
 ## Usage
 
-1. Start Lilith locally.
-2. Open the dashboard.
-3. Enter an authorized target URL.
-4. Run the assessment.
-5. Wait for the full scan to complete.
-6. Review the Overview, Findings, Web Application, Network, TLS & DNS, and technology/framework sections.
-7. Use the severity, status, confidence, evidence, and recommendation fields together when analyzing results — no single field tells the whole story.
+1. Start Lilith locally (see above) and open `http://127.0.0.1:8000/`.
+2. Enter a target URL **you own or are explicitly authorized to assess**.
+3. Wait for the scan to complete.
+4. Review the Overview, Findings, Web Application, Network, and TLS & DNS sections.
+5. Read severity, confidence, status, evidence and recommendation together, and check the `NOT_ASSESSED` / `NOT_EXECUTED` / `INCOMPLETE` notes to see what was **not** tested.
 
-**Only scan systems you own or are explicitly authorized to assess.**
+The target is sent only in the `POST /api/scan/` body. It is never placed in the browser URL, storage or cookies, and the dashboard is opened with `scan_id` only.
+
+**Only scan systems you own or are explicitly authorized to assess.** Even a default scan sends dozens of requests, connects to 19 ports and attempts DNS zone transfers; it can trigger IDS/WAF alerts and appear in the target's logs.
 
 ## Screenshots
 
@@ -192,108 +225,100 @@ Use a rollback environment only temporarily: the V1.0 runtime (Django 5.0.4, end
 
 <img width="1859" height="843" alt="3" src="https://github.com/user-attachments/assets/f6c0dab6-06d2-4ce0-a32e-6ff4aa02702d" />
 
-Release screenshots will use authorized lab targets only.
+These screenshots show the V1.0 dashboard and V1.0 result semantics. Release screenshots will use authorized lab targets only.
 
 ## Project Structure
 
 ```
 ./                      (repository root)
 ├── requirements.txt
+├── .python-version
 ├── .env.example
 ├── README.md
+├── CHANGELOG.md
 ├── SECURITY.md
 ├── LICENSE
-├── static/
-│   └── css/
-│       └── lilith.css
-├── templates/
-│   └── base.html
+├── docs/roadmap/       (OWASP 2025 coverage matrix, release-readiness review)
+├── static/css/lilith.css
+├── templates/base.html
 └── ZafiyetTaramasi/
     ├── manage.py
-    ├── ZafiyetTaramasi/
+    ├── ZafiyetTaramasi/    (settings, security_defaults)
     └── Tarama/
         ├── scanners/
-        ├── services/
+        ├── services/       (orchestrator, scan_runner, ssrf_guard, safe_http, safe_socket, evidence_redaction, …)
         ├── migrations/
         ├── templates/
+        ├── version.py
         ├── models.py
         ├── views.py
         ├── urls.py
         └── tests.py
 ```
 
-## Security & Responsible Use
+## Security boundaries
 
-V1's security-relevant design choices:
+- **Authorized targets only.** Lilith does not verify authorization; you are responsible for it.
+- **SSRF enforcement.** Loopback, private, link-local, CGNAT, multicast, reserved, documentation, cloud-metadata and IPv4-embedded IPv6 addresses are refused on every connection, including redirects, form actions, port and TLS sockets and DNS nameservers. The guard cannot be relaxed by a setting or environment variable, so private-network lab targets are blocked too.
+- **Sensitive evidence handling.** Evidence is redacted before truncation and again at every storage and output point. Error messages are fixed and sanitized; tracebacks, resolved internal IPs and credentials do not reach the API or UI.
+- **Active-probe boundary.** Default scans send no injection payloads and no authentication attempts. Active modes are code-only and bounded (3 forms × 3 fields; XSS 100 requests; auth 5 + 1 + ≤ 5 submissions); WAF, challenge or rate-limit responses stop further probing with no retry or evasion.
+- **TLS.** Certificate verification is never disabled or relaxed.
+- **Untrusted output.** The dashboard inserts every scan-result string as text, not HTML.
+- **Local data.** Results are stored in local SQLite; nothing is sent to a third-party service.
 
-- **SSRF protection.** Every scan target is validated before use, rejecting localhost, private/internal ranges, cloud metadata addresses, and unsupported schemes.
-- **Sanitized error handling.** Unexpected internal exception details are not exposed through the API or frontend — the server-side log receives the full detail; the client receives a generic, sanitized message.
-- **Untrusted output handling.** The frontend treats every scan-result string as untrusted data and renders evidence using safe text insertion rather than raw HTML.
-- **Local-first data.** Scan results are stored locally in SQLite by default; nothing is sent to a third-party service.
-- **Secure defaults.** `DEBUG` is off, only loopback `Host` headers are accepted, forwarded-host headers are not trusted, no CORS headers are sent, and CSRF protection stays enabled for every scan-starting endpoint.
-- **Deployment model.** Lilith is a single-user, local tool **without authentication or authorization**: anyone who can reach its HTTP port can start scans and read every scan result. Do not expose it on a network. Remote or multi-user deployment requires authentication, authorization, TLS (`SECURE_*` / secure cookies — the four `manage.py check --deploy` warnings that remain are HTTPS-only settings left off for local HTTP), a reverse proxy configured for trusted forwarded headers, and network access controls. None of these are provided in V1.1. See [SECURITY.md](SECURITY.md).
+Lilith has not undergone a formal third-party security audit. Treat it as an open-source V1 project, not an audited product.
 
-Lilith has not undergone a formal third-party security audit. Treat it as a V1 open-source project, not an audited product.
+## Known limitations
 
-Lilith is intended for security research, education, and authorized security assessments. Only scan systems you own or systems for which you have explicit permission to test. Users are responsible for ensuring their testing complies with applicable authorization, policy, and legal requirements.
+**Release and validation**
+- The **Validation Lab has not been run**. All verification so far is the network-isolated, mocked test suite; real-target accuracy is unverified.
+- Not production-ready; no remote or multi-user deployment; no authentication, user accounts or report export.
+
+**Coverage**
+- No full OWASP Top 10 coverage. In default scans, A05 (Injection) is limited to static DOM-XSS analysis and A07 (Authentication) to passive login checks and unauthenticated Redis. Active injection and authentication testing is lab-only and has no UI/API entry point.
+- Acceptance of legacy TLS protocols and weak ciphers is not assessed (the local client offers only TLS 1.2+ and strong ciphers).
+- No crawling: only the target page, fixed path lists and the first 3 nameservers are examined.
+- SPF/DMARC is checked only on the exact host (no organizational-domain lookup), so absence is an observation, not a finding.
+- AXFR is reported `SECURE` only for an explicit REFUSED answer; NOTAUTH, empty answers and connection failures are `INCOMPLETE`.
+- Redirect-scope checks cover CMS path probes only; an http→https redirect counts as a different origin.
+
+**Accuracy**
+- WAF and rate-limit detection relies on status codes (403/406/419/429, 503 with `Retry-After`); a `200` challenge page or silent filtering is not recognized, and an application's own 403 stops that scanner's probes.
+- DOM-XSS analysis is static source/sink proximity, not data-flow analysis; RAWTEXT/RCDATA contexts (`<textarea>`, `<title>`, `<style>`) are not classified.
+- Credential-surface detection and success/negative-signal patterns are English-oriented; localized forms can be missed or over-skipped.
+- Path baselines are measured without extensions; servers that behave differently per extension can produce `POTENTIAL` results.
+- In lab mode, injection payloads can change target state and command payloads run read-only commands; CMD/NoSQL URL-parameter paths have no repeat, and a time-based SQL finding is CRITICAL.
+
+**Reporting**
+- Historical findings keep the classification rules of the version that produced them (see [Reading results](#reading-results)).
+- The `forms_detected` / `host_name` pseudo-findings are counted in the API summary totals, although the UI hides them.
+- After a server restart, scans that were running stay `RUNNING` and the dashboard keeps polling.
+- jQuery is loaded from a CDN without Subresource Integrity, and Lilith's pages send no Content-Security-Policy.
+- Redaction does not cover positional SQL dump values, Turkish key names (`sifre`, `parola`), path-embedded tokens or third-party exception text in server-side tracebacks.
 
 ## Testing
 
 ```bash
 python ZafiyetTaramasi/manage.py check
-python ZafiyetTaramasi/manage.py test Tarama --verbosity=1
+python ZafiyetTaramasi/manage.py makemigrations --check --dry-run
+python ZafiyetTaramasi/manage.py test Tarama
 ```
 
-V1 currently contains 185 automated tests, covering:
-
-- scanner regression behavior
-- injection false-positive cases
-- the finding contract (severity/confidence/status/evidence)
-- severity and status aggregation
-- SSRF protection
-- orchestrator failure isolation
-- asynchronous scan persistence
-- API contracts
-- sensitive error leakage
-
-## Current V1 Limitations
-
-Lilith V1 is transparent about its current boundaries:
-
-- DOM XSS detection is heuristic/static proximity analysis, not full data-flow analysis.
-- RAWTEXT/RCDATA HTML contexts such as `<textarea>`, `<title>`, and `<style>` are not specially classified during XSS context detection.
-- URL-parameter reproducibility validation for command and NoSQL injection is less extensive than the equivalent form-field paths.
-- Baseline/timing helper logic is currently duplicated across several injection scanners rather than sharing a common module.
-- V1 is intended primarily for local, educational, and authorized assessment workflows.
-- No report export / PDF generation in V1.
-- No user/account system.
-- No scan-history UI in the public dashboard.
+The suite contains **606** automated tests. It blocks all real network access (DNS and sockets) and mocks timing, so it is deterministic and runs offline. It covers scanner regressions and false-positive cases, the finding contract, OWASP 2025 mapping, SSRF enforcement on every connection, evidence and URL redaction, soft-404 baselines, response semantics, the default active-probe and authentication boundaries, TLS and DNS classification, secure settings and host validation, API contracts, and failure isolation. A `RuntimeError: db_connection_string_xyz_secret` traceback in the output is the expected log of a failure-isolation test.
 
 ## Roadmap
 
-### V1.x
+- **1.1.0 release gates:** Validation Lab build and run (mandatory), `pip-audit` re-run, sign-off on the `check --deploy` HTTPS warnings, merge to `main`, tags.
+- **After 1.1.0:** scanner accuracy refinements, per-version TLS enumeration, UI/accessibility polish, optional report export.
 
-- Scanner accuracy refinements
-- UI/accessibility polish
-- Better evidence normalization
-- Improved documentation
-- Optional report export
-
-### V2
-
-- Plugin/extensibility model
-- Richer scan orchestration
-- More structured reporting
-- Expanded lab/testing environment support
-
-No dates are promised for the above, and none of it changes V1's current scope.
+No dates are promised, and none of this changes 1.1.0's scope.
 
 ## Contributing
 
 1. Open an issue describing the change you'd like to make.
-2. Keep scanner changes evidence-based — new detections should be grounded in observable, reproducible behavior.
-3. Add or update regression tests for any scanner behavior you change.
-4. Avoid changes that increase false-positive rates without supporting evidence.
+2. Keep scanner changes evidence-based: new detections must rest on observable, reproducible behavior.
+3. Add or update regression tests for any behavior you change.
+4. Do not weaken the SSRF guard, redaction, TLS verification or the default active-probe boundary.
 5. Run the complete test suite before submitting a change.
 
 ## License
