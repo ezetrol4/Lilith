@@ -35,7 +35,12 @@ _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 _TOP_KEYS = {"manifest_version", "network", "target", "honeypot"}
 _NETWORK_KEYS = {"lab_subnet", "forbidden_subnet", "lab_gateway", "forbidden_gateway", "lab_dns"}
-_TARGET_KEYS = {"id", "ipv4", "hostnames", "origin", "raw"}
+_TARGET_KEYS = {"id", "ipv4", "hostnames", "origin", "raw", "kind", "provenance",
+                "service", "image_ref", "reset", "state_probe"}
+TARGET_KINDS = ("SAFE", "VULNERABLE", "MISCONFIGURED", "EDGE")      # honeypots are [[honeypot]] (FORBIDDEN)
+TARGET_PROVENANCE = ("FIXTURE", "THIRD_PARTY")
+RESET_KINDS = ("RECREATE", "DB_SNAPSHOT")
+_IMAGE_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?$")
 _ORIGIN_KEYS = {"url", "paths"}
 _RAW_KEYS = {"tcp", "udp"}
 _HONEYPOT_KEYS = {"id", "ipv4"}
@@ -65,6 +70,12 @@ class Target:
     origins: tuple[Origin, ...]
     tcp_ports: frozenset[int]
     udp_ports: frozenset[int]
+    kind: str = "SAFE"
+    provenance: str = "FIXTURE"
+    service: str | None = None          # LAB-4 container fields: validated, not used before LAB-4/5
+    image_ref: str | None = None
+    reset: str | None = None
+    state_probe: str | None = None      # name of a controller-defined probe, never a command
 
     def socket_endpoints(self) -> frozenset[tuple[ipaddress.IPv4Address, int, str]]:
         endpoints = {(self.ipv4, o.port, "tcp") for o in self.origins}
@@ -90,6 +101,7 @@ class LabManifest:
     targets: tuple[Target, ...]
     honeypots: tuple[Honeypot, ...]
     digest: str        # SHA-256 of the canonical JSON form; binds attestations to this manifest
+    scenarios: tuple = ()               # LAB-3: only when loaded from a manifest directory
 
     def target(self, target_id: str) -> Target:
         for target in self.targets:
@@ -132,19 +144,31 @@ def path_in_scope(normalized_path: str, prefix: str) -> bool:
 # --- loading and validation ---
 
 def load_manifest(path) -> LabManifest:
+    """A file: the network section only (LAB-2 preflight). A directory: `targets.toml` plus every
+    `scenarios/*.toml` (LAB-3); a directory without scenarios is refused."""
     path = Path(path)
+    if path.is_dir():
+        data = _read_toml(path / "targets.toml")
+        scenario_dir = path / "scenarios"
+        files = sorted(scenario_dir.glob("*.toml")) if scenario_dir.is_dir() else []
+        if not files:
+            raise LabConfigurationError("manifest directory has no scenarios/*.toml")
+        return parse_manifest(data, [(f.name, _read_toml(f)) for f in files])
+    return parse_manifest(_read_toml(path))
+
+
+def _read_toml(path: Path):
     try:
         raw_bytes = path.read_bytes()
     except OSError as exc:
         raise LabConfigurationError(f"manifest not readable: {path.name}") from exc
     try:
-        data = tomllib.loads(raw_bytes.decode("utf-8"))
+        return tomllib.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise LabConfigurationError(f"manifest is not valid UTF-8 TOML: {path.name}") from exc
-    return parse_manifest(data)
 
 
-def parse_manifest(data) -> LabManifest:
+def parse_manifest(data, scenario_documents=None) -> LabManifest:
     _require_table(data, "manifest", _TOP_KEYS, required={"manifest_version", "network", "target"})
     version = data["manifest_version"]
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -194,7 +218,15 @@ def parse_manifest(data) -> LabManifest:
         seen_ids.add(hp_id)
         honeypots.append(Honeypot(id=hp_id, ipv4=ip))
 
-    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    scenarios = ()
+    if scenario_documents is None:
+        digest_input = data
+    else:
+        from .scenarios import parse_scenarios
+        scenarios = parse_scenarios(scenario_documents, {t.id: t for t in targets},
+                                    {h.id for h in honeypots}, version)
+        digest_input = {"targets": data, "scenarios": [[name, doc] for name, doc in scenario_documents]}
+    canonical = json.dumps(digest_input, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
     return LabManifest(
         manifest_version=version,
         lab_subnet=lab_subnet,
@@ -205,11 +237,12 @@ def parse_manifest(data) -> LabManifest:
         targets=tuple(targets),
         honeypots=tuple(honeypots),
         digest=hashlib.sha256(canonical.encode("ascii")).hexdigest(),
+        scenarios=scenarios,
     )
 
 
 def _target(raw, where, lab_subnet, reserved) -> Target:
-    _require_table(raw, where, _TARGET_KEYS, required={"id", "ipv4", "hostnames", "origin"})
+    _require_table(raw, where, _TARGET_KEYS, required={"id", "ipv4", "hostnames", "origin", "kind", "provenance"})
     target_id = _identifier(raw["id"], f"{where}.id")
     ipv4 = _host_in(raw["ipv4"], lab_subnet, f"{where}.ipv4")
     if ipv4 in reserved:
@@ -234,8 +267,27 @@ def _target(raw, where, lab_subnet, reserved) -> Target:
     _require_table(raw_ports, f"{where}.raw", _RAW_KEYS, required=set())
     tcp = _ports(raw_ports.get("tcp", []), f"{where}.raw.tcp")
     udp = _ports(raw_ports.get("udp", []), f"{where}.raw.udp")
+    kind = raw["kind"]
+    if kind not in TARGET_KINDS:
+        raise LabConfigurationError(f"{where}.kind must be one of {', '.join(TARGET_KINDS)}")
+    provenance = raw["provenance"]
+    if provenance not in TARGET_PROVENANCE:
+        raise LabConfigurationError(f"{where}.provenance must be one of {', '.join(TARGET_PROVENANCE)}")
+    service = raw.get("service")
+    if service is not None:
+        _identifier(service, f"{where}.service")
+    image_ref = raw.get("image_ref")
+    if image_ref is not None and (not isinstance(image_ref, str) or not _IMAGE_REF_RE.fullmatch(image_ref)):
+        raise LabConfigurationError(f"{where}.image_ref must be name[:tag]; digests belong in images.lock")
+    reset = raw.get("reset")
+    if reset is not None and reset not in RESET_KINDS:
+        raise LabConfigurationError(f"{where}.reset must be one of {', '.join(RESET_KINDS)}")
+    state_probe = raw.get("state_probe")
+    if state_probe is not None:
+        _identifier(state_probe, f"{where}.state_probe")
     return Target(id=target_id, ipv4=ipv4, hostnames=hostnames, origins=origins,
-                  tcp_ports=tcp, udp_ports=udp)
+                  tcp_ports=tcp, udp_ports=udp, kind=kind, provenance=provenance, service=service,
+                  image_ref=image_ref, reset=reset, state_probe=state_probe)
 
 
 def _origin(raw, where, hostnames, ipv4) -> Origin:

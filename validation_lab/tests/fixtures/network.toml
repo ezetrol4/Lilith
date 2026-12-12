@@ -12,6 +12,8 @@ lab_dns = "10.77.0.2"
 [[target]]
 id = "fixture-web"
 ipv4 = "10.77.0.10"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
 hostnames = ["fixture.lab.test"]
 raw = { tcp = [22] }
 
@@ -26,6 +28,8 @@ raw = { tcp = [22] }
 [[target]]
 id = "second-web"
 ipv4 = "10.77.0.11"
+kind = "SAFE"
+provenance = "THIRD_PARTY"
 hostnames = ["second.lab.test"]
 
   [[target.origin]]
@@ -35,6 +39,8 @@ hostnames = ["second.lab.test"]
 [[target]]
 id = "dns-auth"
 ipv4 = "10.77.0.53"
+kind = "EDGE"
+provenance = "FIXTURE"
 hostnames = ["ns1.lab.test"]
 raw = { tcp = [53], udp = [53] }
 

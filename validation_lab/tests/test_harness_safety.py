@@ -976,16 +976,30 @@ class ProductionUnchangedTest(_HarnessTestBase):
         self.assertIn("LAB REFUSED", out.stderr)
 
     def test_harness_does_not_enable_active_probes_or_auth(self):
-        forbidden = ("active_probes", "time_based_probes", "stored_probes", "ActiveAuthAuthorization",
-                     "rate_limit_probe", "default_credentials", "os.environ", "getenv",
-                     "DJANGO_SETTINGS_MODULE", "django.conf")
+        """No harness module can enable active probes or active auth. LAB-3 refinement: the
+        manifest schema (`scenarios.py`) must NAME the flags to validate them, so there (and only
+        there) they may appear inside string literals; nowhere may they appear as code."""
+        import io
+        import tokenize
+        flags = ("active_probes", "time_based_probes", "stored_probes", "rate_limit_probe",
+                 "default_credentials")
+        everywhere = ("ActiveAuthAuthorization", "auth_safety", "os.environ", "getenv",
+                      "DJANGO_SETTINGS_MODULE", "django.conf", "settings.configure")
         for path in sorted((REPO_ROOT / "validation_lab").rglob("*.py")):
             if "tests" in path.relative_to(REPO_ROOT / "validation_lab").parts:
                 continue
             text = path.read_text(encoding="utf-8")
-            for token in forbidden:
+            code = " ".join(tok.string for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+                            if tok.type not in (tokenize.COMMENT, tokenize.STRING, tokenize.FSTRING_START,
+                                                tokenize.FSTRING_MIDDLE, tokenize.FSTRING_END))
+            for token in everywhere:
                 with self.subTest(file=path.name, token=token):
                     self.assertNotIn(token, text)
+            for token in flags:
+                with self.subTest(file=path.name, flag=token):
+                    self.assertNotIn(token, code)                    # never used as code
+                    if path.name != "scenarios.py":
+                        self.assertNotIn(token, text)                # not even mentioned elsewhere
 
     def test_default_scanner_flags_unchanged_inside_the_scope(self):
         import importlib.util

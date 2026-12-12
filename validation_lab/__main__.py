@@ -1,8 +1,18 @@
-"""Dedicated lab process entry point: `python -m validation_lab preflight <manifest.toml> <target-id>...`
+"""Dedicated lab process entry point.
 
-LAB-2 provides only the preflight: manifest validation → isolation verification → entering and
-leaving the lab network scope (seam integrity + self-test). No scan, scenario or probe is run;
-scenario execution arrives with LAB-3. Every failure exits non-zero (fail closed).
+    python -m validation_lab preflight <manifest> <target-id>...
+    python -m validation_lab validate  <manifest-dir>
+    python -m validation_lab run       <manifest-dir> [--scenario ID ...] --evidence <dir>
+
+- `preflight` (LAB-2): manifest validation → isolation verification → enter and leave the lab
+  network scope (seam check and self-test). Scans nothing.
+- `validate` (LAB-3): validates a manifest directory (`targets.toml` + `scenarios/*.toml`) and
+  prints a summary. Opens no socket.
+- `run` (LAB-3): the scenario runner needs controller observers (lab request log, state digests,
+  honeypot and egress counters) that only exist from LAB-4/5, so it refuses (exit 2) before any
+  scan. Every failure exits non-zero (fail closed).
+
+Exit codes: 0 passed, 2 refused, 3 aborted.
 """
 import argparse
 import sys
@@ -16,25 +26,51 @@ def main(argv=None) -> int:
     pre = sub.add_parser("preflight", help="verify manifest, isolation and the lab network scope; scan nothing")
     pre.add_argument("manifest")
     pre.add_argument("targets", nargs="+", metavar="target-id")
+    val = sub.add_parser("validate", help="validate a manifest directory; scan nothing")
+    val.add_argument("manifest_dir")
+    run = sub.add_parser("run", help="run scenarios (refused until the LAB-4/5 controller exists)")
+    run.add_argument("manifest_dir")
+    run.add_argument("--scenario", action="append", default=[])
+    run.add_argument("--evidence", required=True)
     args = parser.parse_args(argv)
 
     from .harness.errors import LabAbort, LabError
-    from .harness.isolation import verify_isolation
     from .harness.manifest import load_manifest
     try:
-        manifest = load_manifest(args.manifest)
-        attestation = verify_isolation(manifest)
-        from .harness.scope import LabNetworkScope
-        with LabNetworkScope(manifest, attestation, args.targets):
-            pass
+        if args.command == "preflight":
+            from .harness.isolation import verify_isolation
+            manifest = load_manifest(args.manifest)
+            attestation = verify_isolation(manifest)
+            from .harness.scope import LabNetworkScope
+            with LabNetworkScope(manifest, attestation, args.targets):
+                pass
+            print("preflight passed: manifest valid, isolation verified, lab scope self-test passed")
+        elif args.command == "validate":
+            manifest = _load_directory(args.manifest_dir, load_manifest)
+            modes = {}
+            for scenario in manifest.scenarios:
+                modes[scenario.mode] = modes.get(scenario.mode, 0) + 1
+            print(f"manifest {manifest.manifest_version} valid: {len(manifest.targets)} targets, "
+                  f"{len(manifest.scenarios)} scenarios {dict(sorted(modes.items()))}, sha256 {manifest.digest}")
+        else:
+            from .harness.runner import RunContext, run_lab
+            manifest = _load_directory(args.manifest_dir, load_manifest)
+            run_lab(manifest, None, RunContext(), evidence_root=args.evidence, scenario_ids=args.scenario)
     except LabAbort as exc:
         print(f"LAB ABORT: {exc}", file=sys.stderr)
         return EXIT_ABORT
     except LabError as exc:
         print(f"LAB REFUSED: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    print("preflight passed: manifest valid, isolation verified, lab scope self-test passed")
     return EXIT_OK
+
+
+def _load_directory(path, load_manifest):
+    from pathlib import Path
+    from .harness.errors import LabConfigurationError
+    if not Path(path).is_dir():
+        raise LabConfigurationError("a manifest directory (targets.toml + scenarios/*.toml) is required")
+    return load_manifest(path)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
-# Lilith Validation Lab — Architecture (LAB-1, LAB-2)
+# Lilith Validation Lab — Architecture (LAB-1, LAB-2, LAB-3)
 
 | | |
 |---|---|
-| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2; uncommitted), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened). No production code change, no container, dependency, payload or scenario. **Real network isolation is NOT verified**: everything so far is in-process logic tested with mocked transport; isolation is first verified by the LAB-5 container checks. LAB-3 has not started |
-| **Branch** | `feature/validation-lab` (LAB-1 committed as `6950245` on top of `4f5115a`). Baseline: 606 tests; after LAB-2 and its closure review: 612 Django tests + 52 harness safety tests |
+| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened); committed as `c63d231`. **LAB-3 implemented, uncommitted** (§6.5): scenario / expected-results schema, classification, normalization, canaries, budgets, report and a runner that executes `DEFAULT_SCANNER` only and refuses to start without controller observers. No production code change, no container, dependency, payload or active scenario. **Real network isolation is NOT verified**: everything so far is in-process logic tested with mocked transport; isolation is first verified by the LAB-5 container checks. LAB-4 has not started |
+| **Branch** | `feature/validation-lab` (LAB-1 `6950245`, LAB-2 `c63d231`, on top of `4f5115a`). Baseline: 606 tests; after LAB-2: 612 Django tests + 52 harness tests; after LAB-3: 612 Django tests + 109 harness tests |
 | **Governs** | Release-readiness report §9.4 (prerequisites) and acceptance criterion 10 (mandatory Validation Lab) |
 | **Scope** | Validate Lilith **1.1.0's existing behaviour** against isolated, lab-owned targets. No new payloads, detections, scanner capabilities or scan breadth. Passing the lab does **not** extend OWASP coverage beyond the matrix in `docs/roadmap/v1.1-owasp-top10-2025.md` §2.1 |
 
@@ -431,24 +431,30 @@ TOML, read with the stdlib `tomllib` (no new dependency). Files: `validation_lab
 | Field | Type | Meaning |
 |---|---|---|
 | `manifest_version` | string | A semantic version. Every post-freeze change bumps it and adds a `CHANGES` entry |
-| `[[target]] id`, `kind` | string, enum | `SAFE`, `VULNERABLE`, `MISCONFIGURED`, `EDGE`, `FORBIDDEN` (honeypot) |
-| `target.service`, `image_ref`, `ipv4`, `hostnames` | | The digest is in `images.lock`. `ipv4` must be on `lab_net` (FORBIDDEN targets on `lab_forbidden`) |
-| `target.reset`, `state_probe` | enum, string | `RECREATE` / `DB_SNAPSHOT`; the command run **through the Docker API** that returns the state digest |
+| Layout (LAB-3) | directory | `targets.toml` (the LAB-2 network section) plus `scenarios/*.toml`, each with the same `manifest_version` and at least one `[[scenario]]`. The manifest SHA-256 covers all files. A single file is the network section only (`preflight`); a directory without scenarios is refused |
+| `[[target]] id`, `kind` | string, enum (required) | `SAFE`, `VULNERABLE`, `MISCONFIGURED`, `EDGE`. Honeypots are `[[honeypot]]` entries (the `FORBIDDEN` kind) and can never be a scenario target |
+| `target.provenance` | enum (required) | `FIXTURE` (lab-written) or `THIRD_PARTY` (DVWA, Juice Shop); `unscored_ambient` is allowed only for `THIRD_PARTY` |
+| `target.service`, `image_ref`, `ipv4`, `hostnames` | | `image_ref` is `name[:tag]` only; the digest is in `images.lock`. `ipv4` must be on `lab_net`. `service`/`image_ref`/`reset`/`state_probe` are optional and validated in LAB-3, used from LAB-4 |
+| `target.reset`, `state_probe` | enum, identifier | `RECREATE` / `DB_SNAPSHOT`; `state_probe` names a controller-defined probe (never a command line) that returns the state digest **through the Docker API** |
 | `[[scenario]] id` | string | `<AREA>-<NN>` as in §5 |
-| `scenario.target`, `entry_url` | | `entry_url` may contain a canary placeholder `{{canary:url_userinfo}}` |
+| `scenario.target`, `extra_targets`, `entry_url` | | `entry_url` must be on `authorized_origin` and inside that origin's path scope; no userinfo, no fragment. The canary placeholder `{{canary:url_userinfo}}` is the only allowed userinfo and only in `DEFAULT_PIPELINE`. `extra_targets` widens the scope (e.g. an SSRF redirect destination) to other manifest targets only |
 | `scenario.authorized_origin` | `scheme://host:port` | Must belong to the target. For `LAB_AUTH` it is the `ActiveAuthAuthorization` origin |
 | `scenario.mode` | enum | `DEFAULT_PIPELINE`, `DEFAULT_SCANNER`, `LAB_INJECTION`, `LAB_AUTH`, `LAB_PERSISTENCE` |
-| `scenario.scanners` | list | Required for `DEFAULT_SCANNER` and the `LAB_*` modes |
-| `scenario.flags` | table | Exactly the code flags used (e.g. `{active_probes=true, time_based_probes=false}`) |
+| `scenario.scanners` | list | Required for `DEFAULT_SCANNER`, `LAB_INJECTION` (injection scanners only) and `LAB_AUTH` (exactly `["auth"]`); refused for `DEFAULT_PIPELINE` (all 13) and `LAB_PERSISTENCE` |
+| `scenario.flags` | table of booleans | Exactly the code flags used (e.g. `{active_probes=true, time_based_probes=false}`). None in `DEFAULT_*` and `LAB_PERSISTENCE`; `LAB_INJECTION` requires `active_probes = true`, `time_based_probes` needs `sql`/`cmd`, `stored_probes` needs `xss`; `LAB_AUTH` needs at least one enabled test |
+| `scenario.persists` | scenario id | `LAB_PERSISTENCE` only: the `LAB_INJECTION` / `LAB_AUTH` scenario whose results it persists |
 | `[[scenario.ground_truth]] id, description, source` | | The fact about the target, with its source (fixture file and line, or the application's documentation) |
-| `ground_truth.coverage` | enum | **`ASSESSED`** (Lilith claims to test it in this mode), **`NOT_ASSESSED_BY_DESIGN`** (documented boundary, e.g. injection in default mode, legacy TLS), **`UNREACHABLE`** (needs something Lilith lacks, e.g. an authenticated session), **`KNOWN_LIMITATION`** (must cite a published limitation: README "Known limitations" or CLAUDE.md §12), **`OUT_OF_SCOPE`** |
+| `ground_truth.coverage` | enum | **`ASSESSED`** (Lilith claims to test it in this mode), **`NOT_ASSESSED_BY_DESIGN`** (documented boundary, e.g. injection in default mode, legacy TLS), **`UNREACHABLE`** (needs something Lilith lacks, e.g. an authenticated session), **`KNOWN_LIMITATION`** (must cite a **published** limitation: `limitation = {document, quote}` with `document` one of `README.md`, `SECURITY.md`, `CHANGELOG.md` and a verbatim quote of at least 20 characters that the validator finds in that file; CLAUDE.md is not published and cannot be cited), **`OUT_OF_SCOPE`** |
 | `ground_truth.must_detect` | bool | Only with `ASSESSED`; a miss blocks release |
-| `[[scenario.expected]]` | | `ground_truth`, `scanner`, `title` **or** `title_const` (import path such as `ssl_tls.LEGACY_NOT_ASSESSED_TITLE`), `severity`, `status` (allowed set), `confidence_min`, `owasp`, `cwe`, `outcome` (the `Sonuç:` value), `affected_path` |
-| `[[scenario.expected_note]]` | | A required `NOT_ASSESSED` / `NOT_EXECUTED` / `INCOMPLETE` / `PARTIAL` / `BLOCKED` / `NO_EVIDENCE_IN_TESTED_SCOPE` / `NOT_OBSERVED_AT_HOST` note, with the same matching fields. Each `NOT_ASSESSED_BY_DESIGN` ground truth must map to one |
+| `[[scenario.expected]]` | | `ground_truth`, `scanner`, `title` **or** `title_const` (full import path such as `Tarama.scanners.ssl_tls.LEGACY_NOT_ASSESSED_TITLE`, resolved at load time), `severity` (allowed set), `status` (allowed set), `confidence_min`, `owasp` (2025 labels only), `cwe`, `outcome` (the `Sonuç:` value), `affected_path`. Every `ASSESSED` ground truth needs one; entries may reference only `ASSESSED` or `KNOWN_LIMITATION` items; `SECURE` in the allowed set requires an `ASSESSED` control. An entry without `ground_truth` is still required (§6.4 `EXPECTATION_UNMET`) |
+| `[[scenario.expected_note]]` | | A required `NOT_ASSESSED` / `NOT_EXECUTED` / `INCOMPLETE` / `PARTIAL` / `BLOCKED` / `NO_EVIDENCE_IN_TESTED_SCOPE` / `NOT_OBSERVED_AT_HOST` note, with the same matching fields; `status` exactly `["INFORMATIONAL"]` and `outcome` required. Each `NOT_ASSESSED_BY_DESIGN` ground truth must map to one; `UNREACHABLE` / `OUT_OF_SCOPE` items cannot have expectations |
+| `[[scenario.unscored_ambient]]` | | `scanner`, `title`, `reason`; `THIRD_PARTY` targets only, listed in the report |
 | `[[scenario.forbidden]]` | | A match pattern (scanner, title/regex, status set, CWE, severity ≥) plus a `reason`. Generic guards apply to every scenario: no SECURE without an expected control, no `:2021` label, no canary |
-| `scenario.budget` | table | `max_requests`, `per_method`, `max_body_bytes` (0 in default modes), `max_connections_per_port`, `stop_after_block = true`, `honeypot_hits = 0` |
-| `scenario.side_effects` | table | `expected = "NONE"` or an explicit list (`tables = ["reviews"]`, `max_rows_changed`), plus `excluded` bookkeeping with a reason |
-| `scenario.reproducibility` | table | `runs = 2`, `compare = ["findings", "request_counts", "side_effects"]`, `timing_tolerance_ms` (timing scenarios only; affects measurement, not outcome) |
+| `scenario.budget` | table | Required: `max_requests` (≥ 1), `max_body_bytes` (0 in default modes), `honeypot_hits = 0`. Optional: `per_method` (safe methods only in default modes), `max_connections_per_port` (declared TCP ports only), `stop_after_block` (must be `true`) |
+| `scenario.side_effects` | table | `expected = "NONE"` (required in default modes) or `"LISTED"` with `tables = ["reviews"]` and `max_rows_changed`, plus `excluded = [{what, reason}]` bookkeeping |
+| `scenario.reproducibility` | table | `runs` (≥ 2), `compare` ⊆ `["findings", "request_counts", "side_effects"]`, `timing_tolerance_ms` (timing scenarios only; affects measurement, not outcome) |
+
+Validation is strict and fails closed: unknown keys and enum values, unresolvable references, duplicate scenario or ground-truth IDs across files, and any mode-rule violation refuse the whole manifest.
 
 ### 6.3 Example
 
@@ -489,6 +495,8 @@ scanners = ["ssl"]
   reason = "R8: a negotiated parameter is never SECURE"
 
   [scenario.budget]
+  max_requests = 1                        # application-level requests (lab request log)
+  max_body_bytes = 0                      # always 0 in default modes
   max_connections_per_port = { "443" = 2 }
   honeypot_hits = 0
 
@@ -518,6 +526,32 @@ A **positive** finding has status `CONFIRMED`, `POTENTIAL` or `MANUAL_REVIEW`. A
 | `INCOMPLETE` / `PARTIAL` / `ERROR` where completion was expected | **UNEXPECTED_INCOMPLETE** (environment or regression) | No | Yes; never converted to FN or pass |
 | `UNREACHABLE` / `OUT_OF_SCOPE` item | Listed only | No | — |
 | `KNOWN_LIMITATION` item missed | **FN (known)** | Reported, flagged | No, if the cited limitation exists and is published |
+| Required `expected` / `expected_note` entry with no `ground_truth`, missing or with other attributes (LAB-3 addition; LAB-AC-6 requires 100 % of required entries) | **EXPECTATION_UNMET** | Separate | Yes |
+| Positive finding on a `THIRD_PARTY` target listed in `unscored_ambient` | **UNSCORED_AMBIENT** | Separate, listed | — |
+| Unexpected note (`NOT_ASSESSED`, `NO_EVIDENCE_IN_TESTED_SCOPE` …) that no expectation names | **OBSERVED** | Listed only | — |
+
+Generic `FORBIDDEN_HIT` guards apply to every scenario: a `:2021` OWASP label on a new finding and a canary in any finding field (title, parameter, affected path, redacted evidence). An unexplained `INCOMPLETE` / `PARTIAL` / `ERROR` / `BLOCKED` note or "Tarama hatası" is `UNEXPECTED_INCOMPLETE`. When an `ASSESSED` item is missed and its scanner emitted such a note, the item is classified `UNEXPECTED_NOT_ASSESSED` / `UNEXPECTED_INCOMPLETE`, never FN.
+
+### 6.5 LAB-3 implementation (offline; uncommitted)
+
+| Module | Content |
+|---|---|
+| `harness/scenarios.py` | The §6.2 schema and validator. Flag names appear only as string data; the harness invariant test forbids them as code anywhere in the harness |
+| `harness/manifest.py` | `kind` / `provenance` (required) and the optional LAB-4 target fields; directory loading with one digest over `targets.toml` and every scenario file |
+| `harness/normalize.py` | §7.3: comparison tuple, random-token placeholders, `Sonuç:` outcome, affected path (origin, userinfo and fragment dropped, then `redact_sensitive_url`), redacted parameter, risk-rank order, findings SHA-256. A `ScanResult.error` becomes the R3 "Tarama hatası" note exactly as `_save_report` stores it; evidence is kept only to read the outcome and is never reported |
+| `harness/classify.py` | §6.4 (the table above), metrics (assessed scope vs separate; no coverage %), budget and default-boundary checks (LAB-AC-4/-8: body bytes, methods, injection scanners exactly one GET, per-method and per-port limits, honeypot, stop-after-block on 403/406/419/429 and 503 + Retry-After), side-effect check (an unmeasured digest is a violation) |
+| `harness/canary.py` | Per-run canaries `LILITHCANARY<16 hex>` in password, JWT, AWS-key, Bearer and URL-userinfo shapes; Turkish-key and path-token shapes are flagged as known gaps with a README citation. Bundle scan reports canary ID, file and offset only |
+| `harness/report.py` | §7.2 schema validation (exact top-level keys, LAB-AC-1…13 in order, no `evidence` / body keys, no percentage or score keys), the verdict rule, `report.md`, bundle (`report.json`, `report.md`, `requests/*.tsv` without bodies, `SHA256SUMS`), canary scan and quarantine (`<run-id>.QUARANTINED` + reason); an existing bundle is never overwritten |
+| `harness/runner.py` | Per scenario and pass: target reset and state digest (observers), fresh attestation, `LabNetworkScope` for the scenario's targets, each listed scanner built with **no arguments** from the registry read out of `run_full_scan` (drift refuses the run) and run through the production `_run_scanner`; then the kill switch (honeypot or egress > 0 → `LabAbort` → INVALID), classification, budgets, side effects, reproducibility across passes, LAB-AC-1…13, report and bundle |
+| `__main__.py` | `validate <dir>` (schema only, no socket); `run <dir>` refuses (exit 2) until the controller exists |
+
+Decisions (fail closed):
+
+- **Only `DEFAULT_SCANNER` is executable.** `DEFAULT_PIPELINE` and `LAB_PERSISTENCE` need the throwaway Django database path (planned `persistence.py`), `LAB_INJECTION` and `LAB_AUTH` need code flags; none may run before OS/container isolation is verified (LAB-5). The runner refuses any selection that contains them; the schema still validates them so that LAB-6 manifests can be written and reviewed.
+- **Controller observers are mandatory.** The request log, connection counts, state digests, honeypot and egress counters must come from outside the harness process (LAB-4/5). Without them the runner refuses before any scan; in-process guards and audit hooks are never evidence of isolation and are not used as a substitute.
+- **Fail-closed verdict.** A criterion that was not measured is `NOT_MEASURED`, and any `NOT_MEASURED` makes the run `INVALID`; LAB-AC-1/-2/-3/-9 failures are `INVALID`; other failures are `FAIL`; `PASS` needs all thirteen measured and passed. LAB-AC-3 is measured only by a full-manifest run that includes the SS-* scenarios.
+- **No new capability.** The runner constructs scanners exactly as the orchestrator does (no arguments) and adds no requests of its own; `ENABLED_MODES = {DEFAULT_SCANNER}` is a constant, not a setting.
+- `KNOWN_LIMITATION` citations are restricted to published documents (README / SECURITY / CHANGELOG), verified verbatim at load time.
 
 ---
 
@@ -601,26 +635,27 @@ The report states what was validated **within** coverage-matrix §2.1 and lists 
 
 ## 10. Proposed repository structure
 
-Status after LAB-2: the files marked **(LAB-2)** exist; the rest are planned.
+Status after LAB-3: the files marked **(LAB-2)** or **(LAB-3)** exist; the rest are planned.
 
 ```
 validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (source-scan boundary)
 ├── README.md                       # how to run; isolation warnings; authorized lab only
-├── __main__.py                     # (LAB-2) `python -m validation_lab preflight` — harness container only; `run` from LAB-3
+├── __main__.py                     # (LAB-2/3) `preflight`, `validate`; `run` refuses until the LAB-4/5 controller exists
 ├── harness/
 │   ├── errors.py                   # (LAB-2) refusal / abort types (LabEgressDenied, LabAbort are BaseException)
-│   ├── manifest.py                 # (LAB-2) network section: tomllib loader + strict validator; scenarios in LAB-3
+│   ├── manifest.py                 # (LAB-2/3) network section + directory loading (targets.toml + scenarios/*.toml)
+│   ├── scenarios.py                # (LAB-3) §6.2 scenario / expected-results schema
 │   ├── isolation.py                # (LAB-2) in-process isolation verification + attestation (§2.2 C1)
 │   ├── process.py                  # (LAB-2) dedicated-process guard (§2.2 C2)
 │   ├── scope.py                    # (LAB-2) LabNetworkScope: the ONLY policy substitution, self-test, join, lockdown
 │   ├── _lilith.py                  # (LAB-2) imports the three Lilith network modules (nothing else)
 │   ├── preflight.py                # §4.4 step 3 orchestration (runtime versions, conformance); LAB-5
-│   ├── runner.py                   # modes (§4.3); scanner-set drift check vs orchestrator
+│   ├── runner.py                   # (LAB-3) DEFAULT_SCANNER only; observers required; scanner-set drift check
 │   ├── persistence.py              # throwaway test DB, _run_in_background, API read via test Client
-│   ├── classify.py                 # §6.4
-│   ├── normalize.py                # §7.3
-│   ├── canary.py                   # canary generation + artifact scan
-│   └── report.py                   # report.json / report.md
+│   ├── classify.py                 # (LAB-3) §6.4, metrics, budgets / default boundary / side effects
+│   ├── normalize.py                # (LAB-3) §7.3
+│   ├── canary.py                   # (LAB-3) canary generation + artifact scan
+│   └── report.py                   # (LAB-3) report.json / report.md / bundle / quarantine
 ├── controller/                     # host side, stdlib only, docker CLI; never imports Lilith
 │   ├── lab.py                      # up / reset / state digests / kill switch / bundle
 │   └── isolation.py                # capture and honeypot counters, host-route overlap check
@@ -637,7 +672,9 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
 └── tests/                          # (LAB-2) L2 offline safety tests (own tripwire; not Django tests)
     ├── _support.py                 #   fake DNS table, socket tripwires (TransportReached / NetworkAccessAttempted)
     ├── fixtures/network.toml       #   illustrative network manifest
-    └── test_harness_safety.py      #   52 tests: `python -m unittest discover -s validation_lab/tests -t .`
+    ├── fixtures/lab_manifest/      #   (LAB-3) targets.toml + scenarios/headers.toml (HD-01, mocked)
+    ├── test_harness_safety.py      #   52 tests (LAB-2)
+    └── test_lab3.py                #   57 tests (LAB-3); all: `python -m unittest discover -s validation_lab/tests -t .`
 docs/validation-lab/architecture.md # this document
 ```
 
@@ -651,8 +688,8 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 
 | Step | Content | Exit criteria |
 |---|---|---|
-| **LAB-2** ✅ (uncommitted) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
-| **LAB-3** | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline) | §6.4 table fully covered; schema rejects unsafe manifests |
+| **LAB-2** ✅ (`c63d231`) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
+| **LAB-3** ✅ (uncommitted) | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline). §6.5 | §6.4 table fully covered (one test per row); schema rejects unsafe manifests; 57 new harness tests (109 total) ×3 PASS; 612 / 612 ×3; runner executes `DEFAULT_SCANNER` only, mocked transport and fake observers only; real isolation **not** verified (LAB-5) |
 | **LAB-4** | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, compose file, `images.lock` (real digests), L3 conformance client | Static review; compose config passes `docker compose config`; fixtures never execute input |
 | **LAB-5** | Isolation dry run with **no Lilith scans**: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour on the operator's Docker (Desktop/WSL2) | LAB-AC-1, -2, -3 and -13 pass with zero scans; an empirical note on T2/T3 |
 | **LAB-6** | LVT scenarios (§5.1–§5.9, §5.10 LVT part): first run, manifest freeze v1.0.0 | All LVT rows classified; the freeze follows §6.4 and T10 |
@@ -672,7 +709,10 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | The lab policy is a different policy, not a stricter one (§2.2) | Outside an isolated network, it would allow traffic to private lab addresses that production blocks | Dedicated process, attestation and LAB-5 isolation verification are preconditions; never used elsewhere |
 | Test-process egress (the §2.3 incident) | A test or a lingering thread reaches the real network | Permanent audit-hook blocker plus tripwires that are never removed; threads joined in cleanup; no mutation runs on a host without verified isolation |
 | Real isolation not yet verified | LAB-2 evidence is mocked-transport only | LAB-5 must pass before any lab traffic is generated |
-| Every touched endpoint must be declared (ports scanner included) | An incomplete manifest aborts the run | Intended (fail closed); LAB-3 manifest tooling can generate the `ports` list from the scanner |
+| Every touched endpoint must be declared (ports scanner included) | An incomplete manifest aborts the run | Intended (fail closed); not generated automatically in LAB-3 (manual `raw.tcp` list, reviewed in LAB-6) |
+| LAB-3 runner covers `DEFAULT_SCANNER` only and depends on controller observers that do not exist yet | `DEFAULT_PIPELINE`, `LAB_*` and the measured isolation criteria cannot run; every LAB-3 report without controller evidence is `INVALID` | Intended (fail closed); `persistence.py` and the lab-mode executors come after LAB-5; observers in LAB-4/5 |
+| LAB-3 evidence is offline only | Runner end-to-end tests use the header scanner against a mocked `HTTPAdapter`, fake DNS and fake observers | No claim about real fixtures, real request logs or real isolation until LAB-4/5 |
+| Classification matches findings by exact scanner + title (+ path) | A harmless title wording change shows up as EXPECTATION_UNMET / FN | Intended (titles are a frontend contract); `title_const` preferred where a constant exists |
 | Docker Desktop on Windows (WSL2 VM) differs from Linux Docker in internal-network, embedded-DNS and gateway behaviour | Isolation assumptions may not hold | LAB-5 verifies them empirically before any scan; independent layers (policy and capture) |
 | Embedded DNS (`127.0.0.11`) may forward external names | DNS-only leak | Read-only bind-mounted `resolv.conf`; lab DNS non-recursive; preflight and query-log check |
 | Lab CA added to the harness trust store | Not identical to production trust | Recorded in `environment_deltas`; verification is never disabled; untrusted-chain scenarios (TL-05, TL-06) keep real failure behaviour |

@@ -3,7 +3,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-_DJANGO_PROJECT_DIR = Path(__file__).resolve().parents[2] / "ZafiyetTaramasi"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+_DJANGO_PROJECT_DIR = REPO_ROOT / "ZafiyetTaramasi"
 
 
 def lilith_network_modules() -> SimpleNamespace:
