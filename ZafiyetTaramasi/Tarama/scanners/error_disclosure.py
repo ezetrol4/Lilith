@@ -9,13 +9,13 @@ Kontroller:
 """
 import re
 import requests
-from urllib.parse import urlparse
 
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from ..services.evidence_redaction import redact_sensitive_text, redact_then_truncate
 from ..services.path_baseline import PathBaseline, Relation
 from ..services.safe_http import SafeSession, safe_session
+from ..services.target_scope import origin_base
 
 
 _USER_AGENT = (
@@ -140,6 +140,11 @@ _SWAGGER_SENSITIVE_RE = re.compile(
     r"(\"?(password|secret|api[_-]?key|access[_-]?token|private[_-]?key)\"?\s*:)", re.I,
 )
 
+# N9: hata sayfası değerlendirme sonucu başlıkları (hiçbiri SECURE değildir)
+ERROR_PAGES_PARTIAL_TITLE = "Hata sayfası değerlendirmesi kısmi"
+ERROR_PAGES_INCOMPLETE_TITLE = "Hata sayfası değerlendirmesi tamamlanamadı"
+ERROR_PAGES_NO_EVIDENCE_TITLE = "Test edilen kapsamda hata sayfası ifşası gözlenmedi"
+
 # Hata tetiklemek için kullanılacak sahte yollar
 _ERROR_TRIGGER_PATHS = [
     "/this-page-does-not-exist-xyz-12345",
@@ -180,10 +185,7 @@ class ErrorDisclosureScanner(Scanner):
         result  = ScanResult(scanner="error_disclosure", target=target)
         session = self._make_session()
 
-        parsed = urlparse(target)
-        base   = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            base += f":{parsed.port}"
+        base = origin_base(target)                        # N4: IPv6 köşeli, açık port korunur
 
         self._check_error_pages(session, target, base, result)
         self._check_monitoring_endpoints(session, base, result)
@@ -196,12 +198,14 @@ class ErrorDisclosureScanner(Scanner):
                             target: str, base: str,
                             result: ScanResult) -> None:
         seen_patterns: set[str] = set()
+        analyzed = 0          # N9: yanıtı gerçekten incelenen tetikleyici sayısı
 
         for path in _ERROR_TRIGGER_PATHS:
             url = base + path if path.startswith("/") else target + path
             res = self._get(session, url)
             if res is None:  # 4xx/5xx Response falsy'dir — hata sayfaları tam da bunlardır
                 continue
+            analyzed += 1
 
             body = res.text
             for pattern, description, is_debug_mode in _ERROR_PATTERNS:
@@ -241,15 +245,51 @@ class ErrorDisclosureScanner(Scanner):
                                            "server-side only.",
                         ))
 
-        if not seen_patterns:
+        # N9: yanıtsız / yürütülmeyen yoklama, hata ifşasının önlendiğinin kanıtı DEĞİLDİR.
+        #   kanıt gözlendi        → yukarıdaki bulgular (diğer yoklamalar başarısız olsa da korunur)
+        #   tüm tetikleyiciler incelendi, kanıt yok → INFORMATIONAL NO_EVIDENCE_IN_TESTED_SCOPE
+        #       (3 tetikleyiciye yanıt almak uygulamanın hata ifşasına karşı güvenli olduğunu
+        #       kanıtlamaz — ASLA SECURE değil)
+        #   bir kısmı incelendi, kanıt yok           → INFORMATIONAL PARTIAL
+        #   hiçbiri incelenemedi                      → INFORMATIONAL INCOMPLETE
+        total = len(_ERROR_TRIGGER_PATHS)
+        if seen_patterns:
+            return
+        if analyzed == total:
             result.findings.append(Finding(
                 severity=Severity.INFO,
-                title="Hata sayfaları bilgi sızdırmıyor",
-                evidence="Tetiklenen hatalarda stack trace veya iç yol bulunamadı",
-                confidence=Confidence.MEDIUM,
-                status=FindingStatus.SECURE,
-                description="Triggered error responses did not contain stack traces or internal path "
-                            "disclosure for the patterns this scanner checks.",
+                title=ERROR_PAGES_NO_EVIDENCE_TITLE,
+                evidence=f"Sonuç: NO_EVIDENCE_IN_TESTED_SCOPE — İncelenen tetikleyici: {analyzed}/{total}; "
+                         f"yanıtlarda stack trace / iç yol / debug kalıbı gözlenmedi",
+                confidence=Confidence.HIGH,
+                status=FindingStatus.INFORMATIONAL,
+                description="Every error-trigger request received a response and none matched the disclosure "
+                            "patterns this scanner checks. This covers only these triggers and patterns; other "
+                            "errors, endpoints or application states may still disclose information. This is "
+                            "not a SECURE result.",
+                affected_url=target,
+            ))
+        elif analyzed:
+            result.findings.append(Finding(
+                severity=Severity.INFO,
+                title=ERROR_PAGES_PARTIAL_TITLE,
+                evidence=f"Sonuç: PARTIAL — İncelenen tetikleyici: {analyzed}/{total}; incelenenlerde ifşa "
+                         f"gözlenmedi, {total - analyzed} tetikleyici yanıt vermedi",
+                confidence=Confidence.HIGH,
+                status=FindingStatus.INFORMATIONAL,
+                description="No disclosure was observed in the error responses that were received, but some "
+                            "triggers got no response, so the assessment is partial. This is not a SECURE result.",
+                affected_url=target,
+            ))
+        else:
+            result.findings.append(Finding(
+                severity=Severity.INFO,
+                title=ERROR_PAGES_INCOMPLETE_TITLE,
+                evidence=f"Sonuç: INCOMPLETE — hiçbir hata tetikleyicisine yanıt alınamadı (0/{total})",
+                confidence=Confidence.HIGH,
+                status=FindingStatus.INFORMATIONAL,
+                description="None of the error-trigger requests received a response, so error disclosure was "
+                            "not assessed. This is not a SECURE result.",
                 affected_url=target,
             ))
 

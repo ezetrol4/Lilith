@@ -15,12 +15,12 @@ from .scanners.ports import PortScanner
 from .scanners.sql import SqlInjectionScanner
 from .scanners.xss import XssScanner
 from .scanners.ssl_tls import SslScanner
-from .scanners.dns_scan import DnsScanner
+from .scanners.dns_scan import DMARC_NOT_OBSERVED_TITLE, DnsScanner, SPF_NOT_OBSERVED_TITLE
 from .scanners.cms import CmsScanner
 from .scanners.access_control import AccessControlScanner
 from .scanners.auth import AuthScanner
 from .scanners.integrity import IntegrityScanner
-from .scanners.error_disclosure import ErrorDisclosureScanner
+from .scanners.error_disclosure import ERROR_PAGES_NO_EVIDENCE_TITLE, ErrorDisclosureScanner
 from .scanners.cmd import CmdInjectionScanner
 from .scanners.nosql import NoSqlInjectionScanner
 from .services.ssrf_guard import SSRFError, validate_url
@@ -1844,14 +1844,16 @@ class DnsScannerTest(TestCase):
         titles = [f.title for f in result.findings]
         self.assertIn('Alan adı çözümlenemedi', titles)
 
-    def test_spf_missing_medium(self):
+    def test_spf_not_observed_is_informational(self):
+        """N10: tam host'ta SPF yokluğu gözlemdir — eskiden MEDIUM/CONFIRMED 'SPF kaydı eksik'."""
         scanner = self._scanner()
         scanner._query.side_effect = lambda name, rdtype: (
             ['93.184.216.34'] if rdtype == 'A' else []
         )
         result = scanner.scan('https://example.com')
-        titles = [f.title for f in result.findings]
-        self.assertIn('SPF kaydı eksik', titles)
+        finding = next(f for f in result.findings if f.title == SPF_NOT_OBSERVED_TITLE)
+        self.assertEqual((finding.severity, finding.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+        self.assertNotIn('SPF kaydı eksik', [f.title for f in result.findings])
 
     def test_spf_plus_all_high(self):
         """CLAUDE.md V1: SPF '+all' HIGH olmalı, artık CRITICAL değil."""
@@ -1877,14 +1879,16 @@ class DnsScannerTest(TestCase):
         softfail = next(f for f in result.findings if 'Softfail' in f.title)
         self.assertEqual(softfail.severity, Severity.LOW)
 
-    def test_dmarc_missing_medium(self):
+    def test_dmarc_not_observed_is_informational(self):
+        """N10: _dmarc.<host> yokluğu kuruluş alanı politikasının yokluğunu kanıtlamaz."""
         scanner = self._scanner()
         scanner._query.side_effect = lambda name, rdtype: (
             ['93.184.216.34'] if rdtype == 'A' else []
         )
         result = scanner.scan('https://example.com')
-        titles = [f.title for f in result.findings]
-        self.assertIn('DMARC kaydı eksik', titles)
+        finding = next(f for f in result.findings if f.title == DMARC_NOT_OBSERVED_TITLE)
+        self.assertEqual((finding.severity, finding.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+        self.assertNotIn('DMARC kaydı eksik', [f.title for f in result.findings])
 
     def test_dmarc_p_none_differs_from_missing(self):
         scanner = self._scanner()
@@ -1895,7 +1899,7 @@ class DnsScannerTest(TestCase):
         )
         result = scanner.scan('https://example.com')
         titles = {f.title: f.severity for f in result.findings}
-        self.assertNotIn('DMARC kaydı eksik', titles)
+        self.assertNotIn(DMARC_NOT_OBSERVED_TITLE, titles)
         self.assertEqual(titles.get('DMARC politikası: none (izleme modu)'), Severity.LOW)
 
     def test_dkim_selectors_not_found_does_not_claim_absence(self):
@@ -1920,7 +1924,7 @@ class DnsScannerTest(TestCase):
         result = scanner.scan('https://example.com')
         self.assertIsNone(result.error)
         titles = [f.title for f in result.findings]
-        self.assertIn('SPF kaydı eksik', titles)
+        self.assertIn(SPF_NOT_OBSERVED_TITLE, titles)
 
     def test_dns_resolution_exception_returns_empty_not_crash(self):
         """_query zaten dnspython'un DNSException ailesini yakalıyor — malformed/timeout
@@ -1937,13 +1941,27 @@ class DnsScannerTest(TestCase):
             ['93.184.216.34'] if rdtype == 'A' else
             ['ns1.example.com.'] if rdtype == 'NS' else []
         )
+        # N3 DÜZELTMESİ: eskiden genel `Exception('refused')` SECURE bekleniyordu — herhangi bir
+        # hata "ret" sayılıyordu (kusurun kendisi). Yalnızca GÖZLENEN ret (REFUSED rcode) SECURE;
+        # genel hata INCOMPLETE.
+        import dns.rcode
+        import dns.xfr
         with patch('Tarama.scanners.dns_scan.socket.gethostbyname', return_value='1.2.3.4'), \
-             patch('Tarama.scanners.dns_scan.dns.zone.from_xfr', side_effect=Exception('refused')):
+             patch('Tarama.scanners.dns_scan.dns.zone.from_xfr',
+                   side_effect=dns.xfr.TransferError(dns.rcode.REFUSED)):
             result = scanner.scan('https://example.com')
         titles = [f.title for f in result.findings]
         self.assertIn('Zone Transfer engellendi', titles)
         blocked = next(f for f in result.findings if f.title == 'Zone Transfer engellendi')
         self.assertEqual(blocked.status, FindingStatus.SECURE)
+        self.assertIn('NS: ns1.example.com AXFR isteğini REFUSED', blocked.evidence)
+
+        with patch('Tarama.scanners.dns_scan.socket.gethostbyname', return_value='1.2.3.4'), \
+             patch('Tarama.scanners.dns_scan.dns.zone.from_xfr', side_effect=Exception('refused')):
+            result = scanner.scan('https://example.com')
+        titles = [f.title for f in result.findings]
+        self.assertNotIn('Zone Transfer engellendi', titles)
+        self.assertIn('Zone transfer değerlendirmesi tamamlanamadı', titles)
 
     def test_zone_transfer_allowed_high(self):
         scanner = self._scanner()
@@ -2543,15 +2561,15 @@ class ErrorDisclosureScannerTest(TestCase):
 
     @patch('Tarama.scanners.error_disclosure.requests.Session')
     def test_clean_error_page_info(self, MockSession):
+        """N9: temiz hata sayfaları SECURE değil, test edilen kapsamda kanıt yok (INFORMATIONAL)."""
         instance = MockSession.return_value
         instance.get.return_value = _http_response(404, '<html><body><h1>404 Not Found</h1></body></html>')
 
         result = ErrorDisclosureScanner().scan('https://example.com')
 
-        titles = [f.title for f in result.findings]
-        self.assertIn('Hata sayfaları bilgi sızdırmıyor', titles)
-        finding = next(f for f in result.findings if f.title == 'Hata sayfaları bilgi sızdırmıyor')
-        self.assertEqual(finding.status, FindingStatus.SECURE)
+        finding = next(f for f in result.findings if f.title == ERROR_PAGES_NO_EVIDENCE_TITLE)
+        self.assertEqual(finding.status, FindingStatus.INFORMATIONAL)
+        self.assertNotIn('Hata sayfaları bilgi sızdırmıyor', [f.title for f in result.findings])
 
     @patch('Tarama.scanners.error_disclosure.requests.Session')
     def test_monitoring_endpoint_detected(self, MockSession):
@@ -9145,3 +9163,431 @@ class InjectionDefaultBoundaryUnchangedTest(_SafeHttpTestBase):
                     self.assertEqual(transport.requested, [('GET', _LAB + '/?id=1')])
                     self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
                     self.assertFalse([f for f in result.findings if f.title.endswith('engelleme yanıtı')])
+
+
+# ---------------------------------------------------------------------------
+# V1.1 final review N3 / N4 / N9 / N10 — DNS AXFR ve SPF/DMARC doğruluğu, CMS kapsam,
+# hata ifşası doğruluğu. Gerçek ağ/DNS yok (resolver/transport mock'lu, tripwire açık).
+# ---------------------------------------------------------------------------
+
+import dns.exception
+import dns.rcode
+import dns.resolver
+import dns.xfr
+from urllib.parse import urlsplit
+
+from .scanners.dns_scan import (
+    AXFR_INCOMPLETE_TITLE, AXFR_REFUSED_TITLE, DMARC_NOT_ASSESSED_TITLE, EMAIL_IP_NOT_ASSESSED_TITLE,
+    SPF_NOT_ASSESSED_TITLE,
+)
+from .scanners.cms import OUT_OF_SCOPE_REDIRECT_TITLE
+from .scanners.error_disclosure import ERROR_PAGES_INCOMPLETE_TITLE, ERROR_PAGES_PARTIAL_TITLE
+from .services.target_scope import origin_base
+
+_VULN_STATUSES = (FindingStatus.CONFIRMED, FindingStatus.POTENTIAL, FindingStatus.MANUAL_REVIEW)
+
+
+class _Rdata:
+    def __init__(self, text):
+        self._text = text
+
+    def to_text(self):
+        return self._text
+
+
+def _dns_scanner(answers: dict):
+    """answers[(name, rdtype)] → liste (kayıtlar) veya istisna örneği; tanımsız → NoAnswer."""
+    scanner = DnsScanner()
+
+    def resolve(name, rdtype):
+        value = answers.get((name, rdtype), dns.resolver.NoAnswer())
+        if isinstance(value, BaseException):
+            raise value
+        return [_Rdata(v) for v in value]
+    scanner._resolver = MagicMock()
+    scanner._resolver.resolve.side_effect = resolve
+    return scanner
+
+
+class DnsEmailSecurityAccuracyTest(TestCase):
+    """N10: SPF/DMARC yokluğu yalnızca yetkili yanıtla; sorgu tamamlanamazsa NOT_ASSESSED."""
+
+    _BASE = {('example.com', 'A'): ['93.184.216.34'], ('example.com', 'NS'): []}
+
+    def _titles(self, result):
+        return [f.title for f in result.findings]
+
+    def test_lookup_failures_never_report_missing_records(self):
+        for exc in (dns.exception.Timeout(), dns.resolver.LifetimeTimeout(), dns.resolver.NoNameservers(),
+                    dns.resolver.NoResolverConfiguration(), dns.exception.DNSException()):
+            with self.subTest(exc=type(exc).__name__):
+                scanner = _dns_scanner({**self._BASE, ('example.com', 'TXT'): exc,
+                                        ('_dmarc.example.com', 'TXT'): exc})
+                result = scanner.scan('https://example.com')
+                titles = self._titles(result)
+                self.assertNotIn(SPF_NOT_OBSERVED_TITLE, titles)
+                self.assertNotIn(DMARC_NOT_OBSERVED_TITLE, titles)
+                for title in (SPF_NOT_ASSESSED_TITLE, DMARC_NOT_ASSESSED_TITLE):
+                    finding = next(f for f in result.findings if f.title == title)
+                    self.assertEqual((finding.severity, finding.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+                    self.assertTrue(finding.evidence.startswith('Sonuç: NOT_ASSESSED — DNS sorgusu tamamlanamadı'))
+                summary = summarize_findings(result.findings)
+                self.assertEqual(summary['severity']['medium'], 0)
+
+    def test_nonexistent_domain_is_not_assessed(self):
+        scanner = _dns_scanner({**self._BASE, ('example.com', 'TXT'): dns.resolver.NXDOMAIN(),
+                                ('_dmarc.example.com', 'TXT'): dns.resolver.NXDOMAIN()})
+        result = scanner.scan('https://example.com')
+        titles = self._titles(result)
+        self.assertIn(SPF_NOT_ASSESSED_TITLE, titles)
+        self.assertIn(DMARC_NOT_ASSESSED_TITLE, titles)
+        self.assertNotIn(SPF_NOT_OBSERVED_TITLE, titles)
+        self.assertNotIn(DMARC_NOT_OBSERVED_TITLE, titles)
+
+    def test_exact_host_absence_is_an_observation_not_a_vulnerability(self):
+        """N10: tam host'ta yetkili yokluk yalnızca gözlemdir — kuruluş alanı politikası (DMARC sp=)
+        yokluğu ya da host'un e-posta gönderdiği varsayılmaz; asla MEDIUM/CONFIRMED veya SECURE."""
+        for host in ('example.com', 'www.example.com'):
+            for txt in (dns.resolver.NoAnswer(), ['"google-site-verification=abc"']):
+                with self.subTest(host=host, txt=type(txt).__name__):
+                    scanner = _dns_scanner({(host, 'A'): ['93.184.216.34'], (host, 'NS'): [],
+                                            (host, 'TXT'): txt,
+                                            (f'_dmarc.{host}', 'TXT'): dns.resolver.NXDOMAIN()})
+                    result = scanner.scan(f'https://{host}/')
+                    for title in (SPF_NOT_OBSERVED_TITLE, DMARC_NOT_OBSERVED_TITLE):
+                        [finding] = [f for f in result.findings if f.title == title]
+                        self.assertEqual((finding.severity, finding.status, finding.owasp),
+                                         (Severity.INFO, FindingStatus.INFORMATIONAL, None))
+                        self.assertTrue(finding.evidence.startswith('Sonuç: NOT_OBSERVED_AT_HOST'))
+                        self.assertIn(host, finding.evidence)
+                        self.assertIn('organizational', finding.description)
+                    self.assertNotIn('SPF kaydı eksik', self._titles(result))
+                    self.assertNotIn('DMARC kaydı eksik', self._titles(result))
+                    summary = summarize_findings(result.findings)
+                    self.assertEqual(summary['severity']['medium'], 0)
+                    self.assertFalse([f for f in result.findings
+                                      if f.status in (*_VULN_STATUSES, FindingStatus.SECURE)
+                                      and ('SPF' in f.title or 'DMARC' in f.title)])
+
+    def test_no_organizational_domain_discovery(self):
+        """N10: DNS sorguları genişletilmez — yalnızca hedef host, _dmarc.<host> ve DKIM selector'ları."""
+        scanner = _dns_scanner({('www.example.com', 'A'): ['93.184.216.34']})
+        scanner.scan('https://www.example.com/')
+        names = {call.args[0] for call in scanner._resolver.resolve.call_args_list}
+        allowed = {'www.example.com', '_dmarc.www.example.com'}
+        self.assertFalse({n for n in names if n not in allowed and not n.endswith('._domainkey.www.example.com')})
+        self.assertNotIn('example.com', names)
+        self.assertNotIn('_dmarc.example.com', names)
+
+    def test_observed_records_at_host_keep_their_classification(self):
+        scanner = _dns_scanner({**self._BASE, ('example.com', 'TXT'): ['"v=spf1 +all"'],
+                                ('_dmarc.example.com', 'TXT'): ['"v=DMARC1; p=reject"']})
+        result = scanner.scan('https://example.com')
+        by_title = {f.title: (f.severity, f.status) for f in result.findings}
+        self.assertEqual(by_title["SPF '+all' — Herkese izin veriliyor"], (Severity.HIGH, FindingStatus.CONFIRMED))
+        self.assertEqual(by_title['DMARC politikası: reject (en güçlü)'], (Severity.INFO, FindingStatus.SECURE))
+        self.assertNotIn(SPF_NOT_OBSERVED_TITLE, by_title)
+        self.assertNotIn(DMARC_NOT_OBSERVED_TITLE, by_title)
+
+    def test_dmarc_failure_with_confirmed_domain_is_not_assessed(self):
+        scanner = _dns_scanner({**self._BASE, ('example.com', 'TXT'): ['"v=spf1 -all"'],
+                                ('_dmarc.example.com', 'TXT'): dns.exception.Timeout()})
+        titles = self._titles(scanner.scan('https://example.com'))
+        self.assertIn(DMARC_NOT_ASSESSED_TITLE, titles)
+        self.assertNotIn(DMARC_NOT_OBSERVED_TITLE, titles)
+
+    def test_ip_address_targets_get_no_domain_based_findings(self):
+        for target in ('https://93.184.216.34/', 'http://[2606:2800:220:1:248:1893:25c8:1946]:8080/x'):
+            with self.subTest(target=target):
+                scanner = _dns_scanner({})
+                result = scanner.scan(target)
+                scanner._resolver.resolve.assert_not_called()
+                [finding] = result.findings
+                self.assertEqual(finding.title, EMAIL_IP_NOT_ASSESSED_TITLE)
+                self.assertEqual((finding.severity, finding.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+                self.assertTrue(finding.evidence.startswith('Sonuç: NOT_ASSESSED'))
+
+
+class DnsZoneTransferAccuracyTest(TestCase):
+    """N3: yalnızca gözlenen ret SECURE; çözümleme/zaman aşımı/bağlantı/SSRF engeli INCOMPLETE."""
+
+    def _scan(self, ns_records, ns_ips: dict, xfr_effects: dict):
+        """ns_ips[ns_host] → IP veya istisna; xfr_effects[ip] → istisna veya None (zone döner)."""
+        scanner = _dns_scanner({('example.com', 'A'): ['93.184.216.34'], ('example.com', 'NS'): ns_records,
+                                ('example.com', 'TXT'): ['"v=spf1 -all"'],
+                                ('_dmarc.example.com', 'TXT'): ['"v=DMARC1; p=reject"']})
+
+        def gethostbyname(host):
+            value = ns_ips[host]
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        def from_xfr(gen):
+            effect = xfr_effects[gen]
+            if isinstance(effect, BaseException):
+                raise effect
+            zone = MagicMock()
+            zone.__bool__ = lambda self: True
+            zone.nodes.keys.return_value = ['@', 'www', 'internal']
+            return zone
+        with patch('Tarama.scanners.dns_scan.socket.gethostbyname', side_effect=gethostbyname), \
+             patch('Tarama.scanners.dns_scan.dns.query.xfr', side_effect=lambda ip, domain, **kw: ip) as xfr, \
+             patch('Tarama.scanners.dns_scan.dns.zone.from_xfr', side_effect=from_xfr):
+            result = scanner.scan('https://example.com')
+        return result, xfr
+
+    def _by_title(self, result, title):
+        return [f for f in result.findings if f.title == title]
+
+    def test_observed_refusal_is_secure_for_assessed_nameserver_only(self):
+        result, xfr = self._scan(['ns1.example.com.'], {'ns1.example.com': '93.184.216.10'},
+                                 {'93.184.216.10': dns.xfr.TransferError(dns.rcode.REFUSED)})
+        [secure] = self._by_title(result, AXFR_REFUSED_TITLE)
+        self.assertEqual((secure.severity, secure.status), (Severity.INFO, FindingStatus.SECURE))
+        self.assertTrue(secure.evidence.startswith('Sonuç: REFUSED — NS: ns1.example.com AXFR isteğini REFUSED'))
+        self.assertIn('yalnızca bu ad sunucusu', secure.evidence)
+        self.assertNotIn('NOTAUTH', secure.evidence)
+        self.assertEqual(xfr.call_args.args[0], '93.184.216.10')      # doğrulanmış IP literal
+        self.assertEqual(self._by_title(result, AXFR_INCOMPLETE_TITLE), [])
+
+    def test_notauth_empty_malformed_and_other_rcodes_never_secure(self):
+        """N3: NOTAUTH erişim denetimi değildir; boş/bozuk AXFR yanıtı ve diğer rcode'lar ret değildir."""
+        cases = (
+            (dns.xfr.TransferError(dns.rcode.NOTAUTH), 'ns1.example.com: NOTAUTH yanıtı'),
+            (dns.xfr.TransferError(dns.rcode.SERVFAIL), 'ns1.example.com: AXFR hata yanıtı (SERVFAIL)'),
+            (dns.xfr.TransferError(dns.rcode.NOTIMP), 'ns1.example.com: AXFR hata yanıtı (NOTIMP)'),
+            (dns.exception.FormError('No answer or RRset not for zone origin'),
+             'ns1.example.com: boş/geçersiz AXFR yanıtı'),
+            (ValueError('empty transfer'), 'ns1.example.com: bağlantı/yanıt hatası'),
+        )
+        for exc, reason in cases:
+            with self.subTest(reason=reason):
+                result, _ = self._scan(['ns1.example.com.'], {'ns1.example.com': '93.184.216.10'},
+                                       {'93.184.216.10': exc})
+                self.assertEqual(self._by_title(result, AXFR_REFUSED_TITLE), [])
+                self.assertFalse([f for f in result.findings
+                                  if f.status == FindingStatus.SECURE and 'Zone' in f.title])
+                [incomplete] = self._by_title(result, AXFR_INCOMPLETE_TITLE)
+                self.assertEqual((incomplete.severity, incomplete.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+                self.assertTrue(incomplete.evidence.startswith('Sonuç: INCOMPLETE'))
+                self.assertIn(reason, incomplete.evidence)
+                self.assertNotIn('empty transfer', incomplete.evidence)       # istisna metni sızmaz
+
+    def test_each_refusal_is_scoped_to_its_own_nameserver(self):
+        result, _ = self._scan(
+            ['ns1.example.com.', 'ns2.example.com.', 'ns3.example.com.'],
+            {'ns1.example.com': '93.184.216.10', 'ns2.example.com': '93.184.216.11',
+             'ns3.example.com': '93.184.216.12'},
+            {'93.184.216.10': dns.xfr.TransferError(dns.rcode.REFUSED),
+             '93.184.216.11': dns.xfr.TransferError(dns.rcode.REFUSED),
+             '93.184.216.12': dns.xfr.TransferError(dns.rcode.NOTAUTH)})
+        refusals = self._by_title(result, AXFR_REFUSED_TITLE)
+        self.assertEqual(len(refusals), 2)
+        for finding, own, other in ((refusals[0], 'ns1', 'ns2'), (refusals[1], 'ns2', 'ns1')):
+            self.assertIn(f'NS: {own}.example.com', finding.evidence)
+            self.assertNotIn(other, finding.evidence)
+            self.assertNotIn('ns3', finding.evidence)
+        [incomplete] = self._by_title(result, AXFR_INCOMPLETE_TITLE)
+        self.assertIn('ns3.example.com: NOTAUTH', incomplete.evidence)
+
+    def test_failures_and_blocks_are_incomplete_never_secure(self):
+        cases = (
+            ({'ns1.example.com': socket.gaierror(socket.EAI_NONAME, 'x')}, {}, 'çözümlenemedi'),
+            ({'ns1.example.com': '10.0.0.5'}, {}, 'güvenlik politikasınca engellendi'),
+            ({'ns1.example.com': '93.184.216.10'}, {'93.184.216.10': dns.exception.Timeout()}, 'zaman aşımı'),
+            ({'ns1.example.com': '93.184.216.10'}, {'93.184.216.10': ConnectionRefusedError()}, 'bağlantı/yanıt hatası'),
+            ({'ns1.example.com': '93.184.216.10'}, {'93.184.216.10': EOFError()}, 'bağlantı/yanıt hatası'),
+        )
+        for ns_ips, effects, reason in cases:
+            with self.subTest(reason=reason):
+                with self.assertLogs('Tarama.services.safe_http', 'WARNING') if ns_ips['ns1.example.com'] == '10.0.0.5' \
+                        else contextlib.nullcontext():
+                    result, xfr = self._scan(['ns1.example.com.'], ns_ips, effects)
+                self.assertEqual(self._by_title(result, 'Zone Transfer engellendi'), [])
+                [incomplete] = self._by_title(result, AXFR_INCOMPLETE_TITLE)
+                self.assertEqual(incomplete.status, FindingStatus.INFORMATIONAL)
+                self.assertIn(f'ns1.example.com: {reason}', incomplete.evidence)
+                if reason in ('çözümlenemedi', 'güvenlik politikasınca engellendi'):
+                    xfr.assert_not_called()                                    # SSRF / soket koruması
+
+    def test_mixed_nameservers_report_conclusions_per_server(self):
+        result, _ = self._scan(
+            ['ns1.example.com.', 'ns2.example.com.', 'ns3.example.com.', 'ns4.example.com.'],
+            {'ns1.example.com': '93.184.216.10', 'ns2.example.com': '93.184.216.11',
+             'ns3.example.com': '10.1.1.1'},
+            {'93.184.216.10': dns.xfr.TransferError(dns.rcode.REFUSED),
+             '93.184.216.11': dns.exception.Timeout()})
+        [secure] = self._by_title(result, AXFR_REFUSED_TITLE)
+        self.assertIn('ns1.example.com', secure.evidence)
+        self.assertNotIn('ns2', secure.evidence)
+        self.assertIn("4 NS'ten biri", secure.evidence)
+        [incomplete] = self._by_title(result, AXFR_INCOMPLETE_TITLE)
+        for part in ('ns2.example.com: zaman aşımı', 'ns3.example.com: güvenlik politikasınca engellendi',
+                     '1 NS denenmedi'):
+            self.assertIn(part, incomplete.evidence)
+
+    def test_allowed_transfer_still_confirmed_and_ns_lookup_failure_incomplete(self):
+        result, _ = self._scan(['ns1.example.com.'], {'ns1.example.com': '93.184.216.10'},
+                               {'93.184.216.10': None})
+        [allowed] = self._by_title(result, 'Zone Transfer izin veriliyor (AXFR)')
+        self.assertEqual((allowed.severity, allowed.status), (Severity.HIGH, FindingStatus.CONFIRMED))
+
+        scanner = _dns_scanner({('example.com', 'NS'): dns.exception.Timeout()})
+        result = scanner.scan('https://example.com')
+        [incomplete] = self._by_title(result, AXFR_INCOMPLETE_TITLE)
+        self.assertIn('NS sorgusu: zaman aşımı', incomplete.evidence)
+        self.assertEqual(self._by_title(result, 'Zone Transfer engellendi'), [])
+
+
+class _RedirectAllUnknown(dict):
+    """Tanımsız her URL → 302 Location: verilen hedef."""
+
+    def __init__(self, routes, location):
+        super().__init__(routes)
+        self.location = location
+
+    def get(self, key, default=None):
+        return dict.get(self, key) or (302, {'Location': self.location}, '')
+
+
+class TargetScopeTest(_SafeHttpTestBase):
+    """N4: şema, host (IPv6) ve AÇIK port tüm yol yoklamalarında ve baseline'da korunur."""
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP], 'evil.example': [_PUBLIC_IP_2]})
+
+    def test_origin_base(self):
+        cases = {
+            'https://public.example:8443/app?q=1': 'https://public.example:8443',
+            'http://Public.Example/': 'http://public.example',
+            'https://public.example:443/': 'https://public.example:443',
+            'https://user:FakeOriginPw@public.example:8443/': 'https://public.example:8443',
+            'http://[2606:2800:220:1::1]:8080/x': 'http://[2606:2800:220:1::1]:8080',
+            'https://[2606:2800:220:1::1]/': 'https://[2606:2800:220:1::1]',
+        }
+        for target, expected in cases.items():
+            with self.subTest(target=target):
+                self.assertEqual(origin_base(target), expected)
+
+    def test_explicit_ports_and_ipv6_are_preserved_by_path_probing_scanners(self):
+        targets = ('https://public.example:8443/', 'http://public.example:8080/',
+                   'http://[2606:2800:220:1::1]:8080/')
+        for target in targets:
+            expected = urlsplit(target)
+            for scanner_cls in (CmsScanner, ErrorDisclosureScanner, IntegrityScanner, AccessControlScanner):
+                with self.subTest(target=target, scanner=scanner_cls.__name__):
+                    if expected.hostname.count(':'):
+                        self._dns({'public.example': [_PUBLIC_IP], expected.hostname: [expected.hostname]})
+                    transport = self._transport({target: (200, _HTML, '<html><body>home</body></html>')})
+                    scanner_cls().scan(target)
+                    self.assertTrue(transport.requested)
+                    for _method, url in transport.requested:
+                        parts = urlsplit(url)
+                        self.assertEqual((parts.scheme, parts.hostname, parts.port),
+                                         (expected.scheme, expected.hostname, expected.port), url)
+
+    def test_cms_does_not_follow_redirects_outside_the_target_origin(self):
+        target = 'https://public.example:8443/'
+        for location in ('https://evil.example/landing', 'https://public.example/other-port',
+                         'http://public.example:8443/downgrade'):
+            with self.subTest(location=location):
+                transport = self._transport(_RedirectAllUnknown(
+                    {target: (200, _HTML, '<html><body>home</body></html>')}, location))
+                result = CmsScanner().scan(target)
+                self.assertNotIn('evil.example', transport.hosts())
+                self.assertFalse([u for _m, u in transport.requested if u.startswith(location)])
+                note = next(f for f in result.findings if f.title == OUT_OF_SCOPE_REDIRECT_TITLE)
+                self.assertEqual(note.status, FindingStatus.INFORMATIONAL)
+                self.assertTrue(note.evidence.startswith('Sonuç: NOT_ASSESSED'))
+                self.assertFalse([f for f in result.findings if f.status in _VULN_STATUSES])
+
+    def test_cms_same_origin_redirect_is_still_followed(self):
+        target = 'https://public.example:8443/'
+        transport = self._transport(_RedirectAllUnknown(
+            {target: (200, _HTML, '<html>home</html>'),
+             target + 'landing': (200, _HTML, '<html>landing</html>')}, target + 'landing'))
+        result = CmsScanner().scan(target)
+        self.assertIn(('GET', target + 'landing'), transport.requested)
+        self.assertNotIn(OUT_OF_SCOPE_REDIRECT_TITLE, [f.title for f in result.findings])
+
+
+class _TriggerRoutes(dict):
+    """Hata tetikleyicileri için: `respond(url)` → (status, headers, body) veya None (bağlantı hatası)."""
+
+    def __init__(self, routes, respond):
+        super().__init__(routes)
+        self.respond = respond
+
+    def get(self, key, default=None):
+        if key in self:
+            return dict.get(self, key)
+        response = self.respond(key)
+        if response is not None:
+            return response
+
+        def unreachable(request):
+            raise requests.exceptions.ConnectionError('unreachable')
+        return unreachable
+
+
+class ErrorDisclosureAccuracyTest(_SafeHttpTestBase):
+    """N9: yanıtsız yoklama ifşa önlendiğinin kanıtı değildir."""
+
+    _TARGET = _LAB + '/'
+    _TRACE = '<html><pre>Traceback (most recent call last):\n  File "/srv/app/views.py", line 3</pre></html>'
+
+    def setUp(self):
+        super().setUp()
+        self._dns({'public.example': [_PUBLIC_IP]})
+
+    def _scan(self, respond):
+        self._transport(_TriggerRoutes({self._TARGET: (200, _HTML, '<html>home</html>')}, respond))
+        return ErrorDisclosureScanner().scan(self._TARGET)
+
+    @staticmethod
+    def _is_trigger(url):
+        return any(m in url for m in ('this-page-does-not-exist', 'etc/passwd', "id='", 'id=%27'))
+
+    def test_all_probes_failing_is_incomplete_not_secure(self):
+        result = self._scan(lambda url: None)
+        titles = [f.title for f in result.findings]
+        self.assertNotIn('Hata sayfaları bilgi sızdırmıyor', titles)
+        [finding] = [f for f in result.findings if f.title == ERROR_PAGES_INCOMPLETE_TITLE]
+        self.assertEqual(finding.status, FindingStatus.INFORMATIONAL)
+        self.assertIn('Sonuç: INCOMPLETE', finding.evidence)
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+    def test_partial_assessment_keeps_genuine_finding(self):
+        result = self._scan(lambda url: (500, _HTML, self._TRACE) if 'this-page-does-not-exist' in url else None)
+        disclosure = next(f for f in result.findings if f.title == 'Application Stack Trace Disclosure')
+        self.assertEqual(disclosure.status, FindingStatus.CONFIRMED)
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+
+    def test_partial_without_evidence_is_informational(self):
+        result = self._scan(lambda url: (404, _HTML, '<html>Not found</html>')
+                            if 'this-page-does-not-exist' in url else None)
+        [finding] = [f for f in result.findings if f.title == ERROR_PAGES_PARTIAL_TITLE]
+        self.assertEqual(finding.status, FindingStatus.INFORMATIONAL)
+        self.assertIn('Sonuç: PARTIAL', finding.evidence)
+        self.assertNotIn('Hata sayfaları bilgi sızdırmıyor', [f.title for f in result.findings])
+
+    def test_full_scope_without_evidence_is_informational_never_secure(self):
+        """N9: üç tetikleyiciye de yanıt almak uygulamanın güvenli olduğunu kanıtlamaz."""
+        result = self._scan(lambda url: (404, _HTML, '<html>Not found</html>') if self._is_trigger(url) else None)
+        [finding] = [f for f in result.findings if f.title == ERROR_PAGES_NO_EVIDENCE_TITLE]
+        self.assertEqual((finding.severity, finding.status), (Severity.INFO, FindingStatus.INFORMATIONAL))
+        self.assertTrue(finding.evidence.startswith('Sonuç: NO_EVIDENCE_IN_TESTED_SCOPE'))
+        self.assertIn('İncelenen tetikleyici: 3/3', finding.evidence)
+        self.assertIn('not a SECURE result', finding.description)
+        self.assertNotIn('Hata sayfaları bilgi sızdırmıyor', [f.title for f in result.findings])
+        self.assertFalse([f for f in result.findings if f.status == FindingStatus.SECURE])
+        for title in (ERROR_PAGES_PARTIAL_TITLE, ERROR_PAGES_INCOMPLETE_TITLE):
+            self.assertNotIn(title, [f.title for f in result.findings])
+
+    def test_positive_evidence_suppresses_scope_note(self):
+        result = self._scan(lambda url: (500, _HTML, self._TRACE) if self._is_trigger(url) else None)
+        self.assertTrue([f for f in result.findings if f.title == 'Application Stack Trace Disclosure'])
+        for title in (ERROR_PAGES_NO_EVIDENCE_TITLE, ERROR_PAGES_PARTIAL_TITLE, ERROR_PAGES_INCOMPLETE_TITLE):
+            self.assertNotIn(title, [f.title for f in result.findings])

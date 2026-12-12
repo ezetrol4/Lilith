@@ -18,6 +18,7 @@ from . import owasp as owasp_2025
 from ..services.evidence_redaction import redact_then_truncate
 from ..services.path_baseline import PathBaseline, Relation
 from ..services.safe_http import SafeSession, safe_session
+from ..services.target_scope import origin_base
 
 
 _USER_AGENT = (
@@ -160,9 +161,7 @@ class IntegrityScanner(Scanner):
 
         parsed      = urlparse(target)
         base_domain = (parsed.hostname or "").lower()
-        base        = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            base += f":{parsed.port}"
+        base        = origin_base(target)                # N4: IPv6 köşeli, açık port korunur
 
         res = self._get(session, target)
         if res is None:  # yanıt yok; 4xx/5xx ana sayfa da analiz edilir

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
 from . import owasp as owasp_2025
 from ..services.safe_http import SafeSession, safe_session
+from ..services.target_scope import origin_base
 
 
 _USER_AGENT = (
@@ -88,9 +89,7 @@ class AccessControlScanner(Scanner):
         session = self._make_session()
 
         parsed = urlparse(target)
-        base   = f"{parsed.scheme}://{parsed.hostname}"
-        if parsed.port:
-            base += f":{parsed.port}"
+        base   = origin_base(target)                      # N4: IPv6 köşeli, açık port korunur
         is_https = parsed.scheme == "https"
 
         res = self._get(session, target)

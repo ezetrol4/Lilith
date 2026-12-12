@@ -1,6 +1,5 @@
 import re
 import requests
-from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from .base import Scanner, ScanResult, Finding, Severity, Confidence, FindingStatus
@@ -8,6 +7,7 @@ from . import owasp as owasp_2025
 from ..services.evidence_redaction import redact_then_truncate
 from ..services.path_baseline import PathBaseline, Relation
 from ..services.safe_http import SafeSession, safe_session
+from ..services.target_scope import ScopedSession, origin_base
 
 
 _USER_AGENT = (
@@ -115,6 +115,9 @@ def _verify_sensitive_content(path: str, text: str) -> bool:
     return any(m in lower for m in markers)
 
 
+OUT_OF_SCOPE_REDIRECT_TITLE = "CMS yolu hedef origin dışına yönlendirdi: takip edilmedi"
+
+
 class CmsScanner(Scanner):
     def __init__(self, timeout: float = 10.0):
         self.timeout = timeout
@@ -141,18 +144,36 @@ class CmsScanner(Scanner):
 
         html = res.text
         soup = BeautifulSoup(html, "html.parser")
-        parsed = urlparse(target)
-        base = f"{parsed.scheme}://{parsed.hostname}"
+        # N4: hedefin şeması, host'u (IPv6 köşeli) ve AÇIK portu korunur — eskiden port düşüyor,
+        # `https://h:8443` taraması `https://h:443`'teki başka bir servisi yokluyordu.
+        base = origin_base(target)
+        # Yol yoklamaları ve baseline: her yönlendirme takip edilmeden önce hedef origin'e karşı
+        # doğrulanır; dışarı çıkan yönlendirme takip edilmez (yanıt yok → bulgu yok).
+        probes = ScopedSession(session, target)
 
         self._detect_cms(html, target, result)
         self._check_generator_tag(soup, target, result)
         # HTTP 200 yolun var olduğunu kanıtlamaz (SPA / catch-all / özel 404): hedefin
         # var olmayan yol davranışı tarama başına bir kez ölçülür ve tüm yol yoklamalarında kullanılır.
-        baseline = PathBaseline.build(session, base, self.timeout)
-        self._check_version_paths(session, base, target, result, baseline)
-        self._check_sensitive_paths(session, base, target, result, baseline)
-        self._check_admin_paths(session, base, target, result, baseline)
-        self._check_robots(session, base, target, result)
+        baseline = PathBaseline.build(probes, base, self.timeout)
+        self._check_version_paths(probes, base, target, result, baseline)
+        self._check_sensitive_paths(probes, base, target, result, baseline)
+        self._check_admin_paths(probes, base, target, result, baseline)
+        self._check_robots(probes, base, target, result)
+
+        if probes.blocked_redirects:
+            result.findings.append(Finding(
+                severity=Severity.INFO,
+                title=OUT_OF_SCOPE_REDIRECT_TITLE,
+                evidence=f"Sonuç: NOT_ASSESSED — {probes.blocked_redirects} yol yoklaması hedef origin "
+                         f"({base}) dışına yönlendirdi; yönlendirme takip edilmedi",
+                confidence=Confidence.HIGH,
+                status=FindingStatus.INFORMATIONAL,
+                description="Some CMS path probes redirected to a different scheme, host or port. Redirects "
+                            "outside the scanned origin are not followed, so those paths were not assessed. "
+                            "This is not a SECURE result.",
+                affected_url=target,
+            ))
 
         return result
 
