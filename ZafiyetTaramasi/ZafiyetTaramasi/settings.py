@@ -8,7 +8,7 @@ from ZafiyetTaramasi.security_defaults import (
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Load .env from project root (Proje/.env)
+# Load .env from the repository root (one level above BASE_DIR: ./.env)
 load_dotenv(BASE_DIR.parent / '.env')
 
 # Güvenli varsayılanlar (V1.1 R5, CLAUDE.md §4): ortam değişkenleri yoksa DEBUG kapalı,

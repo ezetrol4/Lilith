@@ -197,7 +197,7 @@ Release screenshots will use authorized lab targets only.
 ## Project Structure
 
 ```
-Proje/
+./                      (repository root)
 ├── requirements.txt
 ├── .env.example
 ├── README.md
