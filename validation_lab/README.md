@@ -30,18 +30,27 @@ it can be enabled from Lilith's settings, environment variables, API or UI. Desi
 1. **Static checks (any host, no Docker):**
    `python -m validation_lab.controller check` validates the compose file against the isolation
    rules and the manifest. It exits 3 while any image digest is unpinned.
-2. **Image acquisition (acquisition host; network allowed; the lab is not running):**
-   - Install Docker Engine (or Docker Desktop) with Compose v2 and BuildKit.
+
+Phases 2 and 3 run on a **dedicated Ubuntu Server LTS VM** (architecture §4.6), never on the
+development host and never on Docker Desktop / WSL2: Phase A (acquisition) with a NAT adapter,
+then a snapshot, then Phase B (isolated execution) with the adapter removed while the VM is off.
+
+2. **Image acquisition (Phase A; VM with network; the lab is not running):**
+   - Install Docker Engine with Compose v2 and BuildKit on the VM (not Docker Desktop).
    - Check that the tag in `compose/images.lock` exists in the registry, then run
      `docker pull python:3.15.2-slim` and read the digest with
      `docker image inspect --format '{{json .RepoDigests}}' python:3.15.2-slim`.
    - Record that `sha256:…` value in `images.lock`, review it, and commit it. **Never guess a digest.**
    - Run `python -m validation_lab.controller prepare`. It pulls by digest, builds `certgen`,
      `fixture`, `harness` and `capture` from that base, and records the image IDs in `.local/`.
-     Debian packages (openssl, tcpdump) and `requirements.txt` are installed at build time.
-3. **Isolation dry run (LAB-5; no scans):** `controller up` runs only after every pre-check
-   passes: static checks, all digests pinned, prepared image IDs unchanged, and no lab subnet
-   overlapping a host route. `controller down` removes containers, networks and volumes.
+     Debian packages (openssl, tcpdump) and `requirements.txt` are installed at build time;
+     record their versions. Then shut down and snapshot the VM.
+3. **Isolation dry run (Phase B, LAB-5; no scans):** `controller up` runs only after every
+   pre-check passes: static checks, all digests pinned, prepared image IDs unchanged, no lab
+   subnet overlapping a host route, and **no IPv4 default route on the host**. After `up`, every
+   fixture must report ready (`ctl ready`, read through `docker exec`, no network probe) within a
+   bounded time; otherwise the lab is torn down and `up` is refused. `controller down` removes
+   containers, networks and volumes.
 4. **Scans (LAB-6 and later):** refused until LAB-5 sign-off. The scenario manifest must be
    frozen first (`controller freeze <dir>`, with a `CHANGES.md` entry).
 

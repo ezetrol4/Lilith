@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened); committed as `c63d231`. **LAB-3 implemented and committed** (`bebb5c6`, §6.5): scenario / expected-results schema, classification, normalization, canaries, budgets, report and a runner that executes `DEFAULT_SCANNER` only and refuses to start without controller observers. **LAB-4 implemented, uncommitted** (§4.5): fixtures, lab DNS / NS, honeypot, certgen, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock` (**UNPINNED**). **Nothing has been built, pulled or started**: Docker is not installed on the development host, so `docker compose config` has never run. No production code change, no new dependency, payload or active scenario. **Real network isolation is NOT verified**: all evidence so far comes from offline tests with mocked transport and a fake Docker CLI; isolation is first verified by the LAB-5 container checks |
-| **Branch** | `feature/validation-lab` (LAB-1 `6950245`, LAB-2 `c63d231`, LAB-3 `bebb5c6`, on top of `4f5115a`). Baseline: 606 tests; after LAB-2: 612 Django tests + 52 harness tests; after LAB-3: 612 + 109; after LAB-4: 612 + 174 |
+| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened); committed as `c63d231`. **LAB-3 implemented and committed** (`bebb5c6`, §6.5): scenario / expected-results schema, classification, normalization, canaries, budgets, report and a runner that executes `DEFAULT_SCANNER` only and refuses to start without controller observers. **LAB-4 implemented and committed** (`a48b973`, §4.5): fixtures, lab DNS / NS, honeypot, certgen, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock` (**UNPINNED**). **Nothing has been built, pulled or started**: Docker is not installed on the development host, so `docker compose config` has never run. **LAB-5 prerequisites prepared offline, uncommitted** (§4.5, §4.6): bounded, fail-closed fixture readiness after every (re)creation, the execution-phase host gate (no default route), and the dedicated Ubuntu VM design with separate acquisition and isolated execution phases. No production code change, no new dependency, payload or active scenario. **Real network isolation is NOT verified**: all evidence so far comes from offline tests with mocked transport and a fake Docker CLI; isolation is first verified by the LAB-5 container checks |
+| **Branch** | `feature/validation-lab` (LAB-1 `6950245`, LAB-2 `c63d231`, LAB-3 `bebb5c6`, LAB-4 `a48b973`, on top of `4f5115a`). Baseline: 606 tests; after LAB-2: 612 Django tests + 52 harness tests; after LAB-3: 612 + 109; after LAB-4: 612 + 174; after the LAB-5 preparation: 612 + 195 |
 | **Governs** | Release-readiness report §9.4 (prerequisites) and acceptance criterion 10 (mandatory Validation Lab) |
 | **Scope** | Validate Lilith **1.1.0's existing behaviour** against isolated, lab-owned targets. No new payloads, detections, scanner capabilities or scan breadth. Passing the lab does **not** extend OWASP coverage beyond the matrix in `docs/roadmap/v1.1-owasp-top10-2025.md` §2.1 |
 
@@ -283,9 +283,9 @@ The harness asserts that its scanner set equals `orchestrator.run_full_scan`'s s
 1. **Controller pre-checks (host):**
    - the tree is clean, and HEAD equals the RC SHA;
    - `images.lock` digests are pulled and match;
-   - the subnets do not overlap host routes;
+   - the subnets do not overlap host routes, and the host has **no IPv4 default route** (isolated execution phase, §4.6);
    - the manifest validates and its hash is recorded.
-2. `certgen` → `compose up` (fresh volumes) → each target is reset (fresh container or DB snapshot), and its state digest is recorded.
+2. `compose up` (fresh volumes; certificates were built in `prepare`) → **every fixture must report ready** (§4.5 readiness; otherwise the lab is torn down and `up` is refused) → each target is reset (fresh container or DB snapshot), must report ready again with a **new process identity**, and its state digest is recorded.
 3. **Harness preflight (inside the container; any failure aborts the run as INVALID):**
    - **Routing and interfaces:** no default route; only `lab_net` and `lab_forbidden` interfaces.
    - **Resolver:** `resolv.conf` holds only lab DNS; a public name (`example.com`) gets REFUSED/NXDOMAIN, and lab DNS logs that query.
@@ -303,9 +303,9 @@ The harness asserts that its scanner set equals `orchestrator.run_full_scan`'s s
    - the bundle is built;
    - raw pcap and DB dumps are deleted or kept local only, outside git.
 
-### 4.5 LAB-4 implementation (offline; uncommitted)
+### 4.5 LAB-4 implementation (offline; committed `a48b973`)
 
-Nothing in LAB-4 has been built, pulled or started. Every test is offline (fake Docker CLI, no socket, no DNS); 65 new tests in `tests/test_lab4.py` (174 harness tests in total).
+Nothing in LAB-4 has been built, pulled or started. Every test is offline (fake Docker CLI, no socket, no DNS); 86 tests in `tests/test_lab4.py` (65 LAB-4 + 21 LAB-5 preparation; 195 harness tests in total).
 
 | Component | Content |
 |---|---|
@@ -328,8 +328,45 @@ Validation (2026-12-13): `python -m validation_lab.controller check` → no stat
 - Debian packages (`openssl` in certgen, `tcpdump` in capture) are installed by `apt-get` **without pinned versions**; the built image IDs are recorded host-locally, but a rebuild can differ.
 - `requirements.txt` is pinned with `==` but **without hashes**; `pip install` in the images does not use `--require-hashes`.
 - Third-party targets (DVWA, Juice Shop; LAB-7) have **no lab-side budget gate**: the controller refuses them, and once supported their budget can only be checked after execution, which leaves LAB-AC-8 `NOT_MEASURED` (INVALID) unless a gate (e.g. a lab-side proxy) is added.
-- Docker Desktop / WSL2 isolation behaviour (internal networks, embedded DNS, gateway, capture visibility) is **unverified**.
-- Fixture readiness after `--force-recreate` is not awaited yet (LAB-5).
+- Docker Desktop / WSL2 isolation behaviour (internal networks, embedded DNS, gateway, capture visibility) is **unverified**; LAB-5 avoids it by running on a dedicated Ubuntu VM (§4.6), and Docker Desktop / WSL2 is not a supported lab host.
+- ~~Fixture readiness after `--force-recreate` is not awaited~~ — done in the LAB-5 preparation (below).
+
+**LAB-5 preparation (offline; uncommitted):**
+
+| Item | Content |
+|---|---|
+| Readiness record | Each fixture (HTTP/TLS, lab DNS / NS, honeypot) writes `ready.json` in its tmpfs state directory **after** every listener is bound and its serving threads have started: PID, process start time (`/proc/<pid>/stat` field 22) and its listeners |
+| `ctl ready --expect proto:port …` | Runs through `docker exec` only and opens **no connection** (a probe connection would itself be an unarmed contact in the evidence). Ready only if: the record is valid; its listeners equal the expected set exactly; the recorded process is alive, has the recorded start time (a record left by an earlier process is stale) and is a `validation_lab.fixtures.*` process; and every expected port is in the kernel socket table (`/proc/net/tcp{,6}` state LISTEN, `/proc/net/udp{,6}` bound). Extra sockets are allowed in `/proc` (Docker's embedded DNS listens in the container's namespace), not in the record |
+| Expected listeners | Derived by the controller from the fixture's own reviewed spec (HTTP spec listeners; `tcp:53`/`udp:53` for zones and lab DNS; the honeypot's ports + `udp:53`), **never** from the manifest's `raw` ports, which list ports that must stay closed |
+| `Controller.wait_ready` | Polls `ctl ready` with a per-exec timeout (`READY_EXEC_TIMEOUT_S` 10 s), poll interval 0.5 s, no new attempt after `READY_DEADLINE_S` 30 s and at most `READY_MAX_ATTEMPTS` 60 (bounded even if the clock stalls); worst case ≈ 40 s. Empty output, an exec failure or timeout and "not ready" are retried; a malformed answer or a `ctl` error fails at once; a ready answer with the **same identity as before the recreation** fails at once (the container was not recreated). Failure → `FixtureNotReady` (an `EvidenceError`), journalled as `not_ready`; the mailbox reports the refusal and the run is INVALID. Constants, not settings |
+| Where it runs | `before_scenario`: drain → recreate → **ready (new identity)** → state digest → arm; a target that is not ready is never armed. `controller up` (`bring_up`): every fixture service (lab DNS, fixtures, honeypot) must be ready, otherwise the lab is torn down (`down -v`) and `up` is refused |
+| Execution-phase gate | `precheck` refuses `up` when the host has an IPv4 default route or its route table cannot be read (fail-closed default); `prepare` (acquisition) is unaffected |
+| Bugs found and fixed | (1) `compose exec` was missing from the Docker CLI allowlist, so a real `DockerCLI` would have refused every `ctl`, mailbox and capture read (the fake Docker hid it). (2) `FixtureState` noticed a re-arm only when `arm.json`'s mtime changed; a re-arm within the timestamp granularity kept the old nonce and the spent budget (fail closed, but wrong). It now compares the record's content. (3) `DockerCLI` let `subprocess.TimeoutExpired` escape; it is now a `DockerError`, with a per-call timeout. Each has a regression test |
+
+### 4.6 LAB-5 execution environment: dedicated Ubuntu VM, two phases (proposed)
+
+The lab runs on a **dedicated Ubuntu Server LTS virtual machine** used for nothing else, not on the Windows development host and not on Docker Desktop / WSL2 (whose internal-network, embedded-DNS and gateway behaviour differs and has not been verified). The VM boundary is an additional, independent isolation layer outside Docker; it does not replace any in-lab control (internal networks, lab DNS, S1 policy, capture, honeypot).
+
+**VM baseline:** a supported Ubuntu Server LTS release (exact release and kernel recorded in provenance); Docker Engine with the Compose v2 plugin and BuildKit/buildx, from Docker's or Ubuntu's signed apt repository (versions recorded); daemon configuration with IPv6 off and Docker's own iptables management left on (required for `internal: true`); no Docker TCP socket; an operator account without the developer's Git credentials, SSH keys or cloud tokens; no shared folders, clipboard or drag-and-drop with the host during execution; the system clock as the only time source (controller and containers share the VM kernel clock, which is what evidence freshness compares).
+
+**Phase A — acquisition (network allowed; the lab is NOT running):**
+
+1. The VM has a NAT network adapter. Install and record Docker Engine, Compose and buildx.
+2. Bring the repository in at the reviewed SHA (e.g. a `git bundle` copied in), never with write credentials.
+3. Check that `python:3.15.2-slim` exists in the registry, `docker pull` it, and read the digest with `docker image inspect --format '{{json .RepoDigests}}'`. The digest goes into `compose/images.lock` through a reviewed commit made on the development host — **never guessed, never edited on the VM without review**.
+4. With the pinned tree: `python -m validation_lab.controller check` (exit 0) and `docker compose config` (clean).
+5. `python -m validation_lab.controller prepare`: pull by digest, build `certgen`, `fixture`, `harness`, `capture`; image IDs go to `.local/prepared.json`. Record the installed Debian package versions (`openssl`, `tcpdump`) and the pip freeze of the harness image in the provenance record.
+6. Shut the VM down and take a snapshot `acquired-<sha>-<digest>`.
+
+**Phase B — isolated execution (no external network):**
+
+1. Change the VM's network in the hypervisor **while it is off**: remove the NAT adapter, attach no adapter (or a host-only adapter without a gateway, used only to copy evidence out after teardown). Record the hypervisor configuration.
+2. Boot and check, without sending traffic: `ip -4 route` has **no default route** (`controller up` refuses otherwise), `ip -6 route` is empty, `resolv.conf` on the VM has no external resolver. No `ping`/`curl` reachability tests (a deliberate leak test belongs to the LAB-5 detector validation inside the lab).
+3. `controller check` → `controller up` (pre-checks: pinned digests, prepared image IDs unchanged, no route overlap, no default route) → readiness of every fixture → LAB-5 dry run: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour, **no Lilith scans**.
+4. `controller down`; evidence leaves the VM only as the reviewed bundle (canary scan clean), copied out with the VM still isolated; raw pcap stays on the VM.
+5. Revert to the `acquired-…` snapshot before the next run, so every run starts from the same state. The VM never goes back to Phase A with lab state on it; a new acquisition starts from a fresh VM or the pre-acquisition snapshot.
+
+**Open, operator-side (not verifiable from this repository):** the hypervisor product and its "no adapter" guarantee, the host firewall, and the snapshot integrity are operator controls; LAB-5 records them but cannot test them. Deliberately broken network-policy mutation tests stay forbidden until this environment has been verified (§2.3).
 
 ---
 
@@ -708,7 +745,7 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
     ├── fixtures/lab_manifest/      #   (LAB-3) targets.toml + scenarios/headers.toml (HD-01, mocked)
     ├── test_harness_safety.py      #   52 tests (LAB-2)
     ├── test_lab3.py                #   57 tests (LAB-3)
-    └── test_lab4.py                #   65 tests (LAB-4); all: `python -m unittest discover -s validation_lab/tests -t .`
+    └── test_lab4.py                #   86 tests (LAB-4 + LAB-5 preparation); all: `python -m unittest discover -s validation_lab/tests -t .`
 docs/validation-lab/architecture.md # this document
 ```
 
@@ -724,8 +761,8 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 |---|---|---|
 | **LAB-2** ✅ (`c63d231`) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
 | **LAB-3** ✅ (`bebb5c6`) | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline). §6.5 | §6.4 table fully covered (one test per row); schema rejects unsafe manifests; 57 new harness tests (109 total) ×3 PASS; 612 / 612 ×3; runner executes `DEFAULT_SCANNER` only, mocked transport and fake observers only; real isolation **not** verified (LAB-5) |
-| **LAB-4** ✅ (uncommitted; §4.5) | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock`, L3 conformance plan | Met: static review and static compose check; fixtures never execute input; 174 / 174 harness ×3, 612 / 612 ×3. **Not met, carried to LAB-5:** real digests in `images.lock` (UNPINNED) and `docker compose config` (no Docker on the development host) |
-| **LAB-5** | Prerequisites: §4.5 open items. Isolation dry run with **no Lilith scans**: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour on the operator's Docker (Desktop/WSL2) | LAB-AC-1, -2, -3 and -13 pass with zero scans; an empirical note on T2/T3 |
+| **LAB-4** ✅ (`a48b973`; §4.5) | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock`, L3 conformance plan | Met: static review and static compose check; fixtures never execute input; 174 / 174 harness ×3, 612 / 612 ×3. **Not met, carried to LAB-5:** real digests in `images.lock` (UNPINNED) and `docker compose config` (no Docker on the development host) |
+| **LAB-5** | Prerequisites: §4.5 open items and the §4.6 environment (readiness and the execution-phase gate are done offline). Isolation dry run with **no Lilith scans** on the dedicated Ubuntu VM in Phase B: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour | LAB-AC-1, -2, -3 and -13 pass with zero scans; an empirical note on T2/T3 |
 | **LAB-6** | LVT scenarios (§5.1–§5.9, §5.10 LVT part): first run, manifest freeze v1.0.0 | All LVT rows classified; the freeze follows §6.4 and T10 |
 | **LAB-7** | DVWA and Juice Shop: pin version and digest, write the ground truth from documentation **before** running, then run | Ground truth committed before the first run |
 | **LAB-8** | Release-candidate run ×2, evidence bundle, acceptance review | LAB-AC-1…13 PASS; readiness criterion 10 met |
@@ -747,7 +784,9 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | LAB-3 runner covers `DEFAULT_SCANNER` only and depends on controller observers that do not exist yet | `DEFAULT_PIPELINE`, `LAB_*` and the measured isolation criteria cannot run; every LAB-3 report without controller evidence is `INVALID` | Intended (fail closed); `persistence.py` and the lab-mode executors come after LAB-5; observers in LAB-4/5 |
 | LAB-3 evidence is offline only | Runner end-to-end tests use the header scanner against a mocked `HTTPAdapter`, fake DNS and fake observers | No claim about real fixtures, real request logs or real isolation until LAB-4/5 |
 | Classification matches findings by exact scanner + title (+ path) | A harmless title wording change shows up as EXPECTATION_UNMET / FN | Intended (titles are a frontend contract); `title_const` preferred where a constant exists |
-| Docker Desktop on Windows (WSL2 VM) differs from Linux Docker in internal-network, embedded-DNS and gateway behaviour | Isolation assumptions may not hold | LAB-5 verifies them empirically before any scan; independent layers (policy and capture) |
+| Docker Desktop on Windows (WSL2 VM) differs from Linux Docker in internal-network, embedded-DNS and gateway behaviour | Isolation assumptions may not hold | Not a supported lab host: LAB-5 runs on a dedicated Ubuntu VM (§4.6) and verifies isolation empirically before any scan; independent layers (policy and capture) |
+| The VM's network isolation is an operator / hypervisor control | A misconfigured adapter would give the VM (not the lab networks) external access | `up` refuses with a default route; hypervisor config recorded; Docker `internal: true`, lab DNS, S1 policy, capture and honeypot stay independent layers |
+| Readiness proves listening sockets, not correct responses | A fixture could listen but answer wrongly | Fixture conformance (L3, §8) runs in the preflight before any scenario; readiness only gates arming |
 | Embedded DNS (`127.0.0.11`) may forward external names | DNS-only leak | Read-only bind-mounted `resolv.conf`; lab DNS non-recursive; preflight and query-log check |
 | Lab CA added to the harness trust store | Not identical to production trust | Recorded in `environment_deltas`; verification is never disabled; untrusted-chain scenarios (TL-05, TL-06) keep real failure behaviour |
 | Container OpenSSL/Linux differ from the Windows `venv-py315` (OpenSSL 3.5.9) | TLS reason codes could differ | Versions recorded; R8 codes already verified offline; mismatches investigated, not waived |

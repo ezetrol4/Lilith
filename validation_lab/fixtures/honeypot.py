@@ -16,10 +16,14 @@ import argparse
 import socketserver
 import threading
 
-from .common import FixtureState
+from .common import FixtureState, write_ready
 
 DEFAULT_TCP_PORTS = (21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 1433, 3306, 3389, 5432, 5900, 6379,
                      8000, 8080, 8443, 27017)
+
+
+def expected_listeners(tcp_ports=DEFAULT_TCP_PORTS) -> list[tuple[str, int]]:
+    return sorted({("tcp", int(p)) for p in tcp_ports} | {("udp", 53)})
 
 
 def serve(state: FixtureState, tcp_ports=DEFAULT_TCP_PORTS, bind="0.0.0.0"):
@@ -46,6 +50,7 @@ def serve(state: FixtureState, tcp_ports=DEFAULT_TCP_PORTS, bind="0.0.0.0"):
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
     for t in threads:
         t.start()
+    write_ready(state.dir, expected_listeners(tcp_ports))
     for t in threads:
         t.join()
 

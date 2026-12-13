@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .common import FixtureError, FixtureState
+from .common import FixtureError, FixtureState, write_ready
 
 PAGES_DIR = Path(__file__).resolve().parent / "pages"
 MAX_BODY = 1 << 20
@@ -301,8 +301,13 @@ def serve(spec, state, certs_dir, bind="0.0.0.0"):
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
     for t in threads:
         t.start()
+    write_ready(state.dir, expected_listeners(spec))       # every socket is bound and served
     for t in threads:
         t.join()
+
+
+def expected_listeners(spec) -> list[tuple[str, int]]:
+    return sorted(("tcp", listener["port"]) for listener in spec["listeners"])
 
 
 def main(argv=None):

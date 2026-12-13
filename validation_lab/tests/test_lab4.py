@@ -12,7 +12,9 @@ import dataclasses
 import hashlib
 import itertools
 import json
+import os
 import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -123,6 +125,18 @@ class FixtureStateTest(unittest.TestCase):
         ctl.arm(self.dir, json.dumps(_arm(nonce="n2", max_requests=1)))
         self.assertEqual(ctl.drain(self.dir), {"log": [], "unarmed": []})
         self.assertEqual(self.state.admit(), "served")
+
+    def test_rearm_is_seen_even_with_an_identical_mtime(self):
+        # Regression: the arm record was reloaded only when its mtime changed, so a re-arm within
+        # the filesystem's timestamp granularity kept the old nonce and the spent budget.
+        ctl.arm(self.dir, json.dumps(_arm(nonce="n1", max_requests=1)))
+        self.assertEqual(self.state.admit(), "served")
+        old = (self.dir / common.ARM_FILE).stat()
+        ctl.arm(self.dir, json.dumps(_arm(nonce="n2", max_requests=1)))
+        os.utime(self.dir / common.ARM_FILE, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(self.state.admit(), "served")
+        self.state.log(proto="http", gate="served")
+        self.assertEqual(json.loads(ctl.drain(self.dir)["log"][0])["nonce"], "n2")
 
     def test_arm_record_is_validated(self):
         for bad in ({**_arm(), "extra": 1}, {**_arm(), "key": "zz"}, {**_arm(), "max_requests": True},
@@ -441,26 +455,42 @@ class ProtocolTest(unittest.TestCase):
 class FakeDocker:
     """Maps `docker compose exec <service> python -m validation_lab.fixtures.ctl …` onto a temp dir
     per service, `compose up --force-recreate <service>` onto wiping that dir, and tcpdump reads onto
-    scripted capture text. Nothing is executed."""
+    scripted capture text. Nothing is executed. `ctl ready` answers ready with a new process
+    identity after every recreation, unless `ready_script[service]` scripts the answers (strings,
+    or exceptions to raise)."""
 
     def __init__(self, root):
         self.root, self.calls, self.capture, self.syn = Path(root), [], "", ""
+        self.generation, self.ready_script, self.exec_timeouts = {}, {}, []
 
     def dir(self, service):
         path = self.root / service
         (path / common.APP_DIR).mkdir(parents=True, exist_ok=True)
         return path
 
-    def compose(self, *args, stdin=None, check=True):
+    def compose(self, *args, stdin=None, check=True, timeout=None):
         self.calls.append(args)
         if args[0] == "up":
             shutil.rmtree(self.root / args[-1], ignore_errors=True)
+            self.generation[args[-1]] = self.generation.get(args[-1], 0) + 1
+            return ""
+        if args[0] == "down":
             return ""
         if args[0] == "exec":
             service, command = args[2], args[3:]
             if command[0] == "tcpdump":
                 return self.syn if "tcp-syn" in " ".join(command) else self.capture
             op = command[3]
+            if op == "ready":
+                self.exec_timeouts.append(timeout)
+                script = self.ready_script.get(service)
+                if script is not None:
+                    answer = script.pop(0) if len(script) > 1 else script[0]
+                    if isinstance(answer, BaseException):
+                        raise answer
+                    return answer
+                identity = f"1:{1000 + self.generation.get(service, 0)}"
+                return json.dumps({"ready": True, "reason": None, "identity": identity})
             out = []
             with mock.patch("sys.stdin", SimpleNamespace(read=lambda: stdin)), \
                     mock.patch("builtins.print", lambda text: out.append(text)):
@@ -468,8 +498,8 @@ class FakeDocker:
             return out[0]
         raise AssertionError(args)
 
-    def exec(self, service, *command, stdin=None):
-        return self.compose("exec", "-T", service, *command, stdin=stdin)
+    def exec(self, service, *command, stdin=None, check=True, timeout=None):
+        return self.compose("exec", "-T", service, *command, stdin=stdin, check=check, timeout=timeout)
 
     def run(self, *args, **kwargs):
         self.calls.append(args)
@@ -581,8 +611,22 @@ class ControllerTest(unittest.TestCase):
         plan = self.ctrl.prepare_plan(pinned)
         self.assertEqual(plan[0], ("pull", "python@sha256:" + "0" * 64))
         self.assertTrue(all("BASE_IMAGE=python@sha256:" + "0" * 64 in step for step in plan[1:]))
-        problems = self.ctrl.precheck(lock_images=unpinned, static_problems=[], route_overlaps=[], prepared_ok=False)
+        problems = self.ctrl.precheck(lock_images=unpinned, static_problems=[], route_overlaps=[], prepared_ok=False,
+                                      host_default_route=False)
         self.assertEqual(len(problems), 2)
+        # Phase separation (architecture §4.6): `up` needs a host without a default route; the
+        # default is fail closed (a caller that does not prove it gets a problem).
+        pinned = [SimpleNamespace(name="python", pinned=True)]
+        self.assertEqual(self.ctrl.precheck(lock_images=pinned, static_problems=[], route_overlaps=[],
+                                            prepared_ok=True, host_default_route=False), [])
+        for kwargs in ({}, {"host_default_route": True}):
+            problems = self.ctrl.precheck(lock_images=pinned, static_problems=[], route_overlaps=[], prepared_ok=True,
+                                          **kwargs)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("default route", problems[0])
+        self.assertTrue(hostroutes.has_default_route(hostroutes.parse_linux("default via 10.0.2.2 dev eth0\n")))
+        self.assertFalse(hostroutes.has_default_route(hostroutes.parse_linux(
+            "172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1\n")))
         with self.assertRaises(lab_mod.ControllerRefused):
             self.ctrl.up_plan(problems)
         up = self.ctrl.up_plan([])
@@ -600,6 +644,292 @@ class ControllerTest(unittest.TestCase):
                                                        "args": {"binding": {"x": 1}}}, DIGEST)["ok"])
 
 
+class FixtureReadinessTest(unittest.TestCase):
+    """`ctl ready` / common.readiness against a fake /proc tree: no socket, no connection."""
+
+    PID, START = 7, 123456
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.state.mkdir()
+        self.proc = Path(tmp.name) / "proc"
+        self.process(self.PID, self.START)
+        self.net(tcp=[("0A", 80), ("0A", 443), ("01", 8080)], udp=[("07", 53)])
+
+    def process(self, pid, start, module="validation_lab.fixtures.http_fixture"):
+        d = self.proc / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        fields = ["S"] + ["0"] * 18 + [str(start)] + ["0"] * 10
+        (d / "stat").write_text(f"{pid} (python (x) y) " + " ".join(fields), encoding="ascii")
+        (d / "cmdline").write_bytes(b"\0".join([b"python", b"-m", module.encode(), b"--state-dir", b"/run/lab"]) + b"\0")
+
+    def net(self, tcp=(), udp=(), tcp6=None):
+        (self.proc / "net").mkdir(parents=True, exist_ok=True)
+        header = "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        def table(rows):
+            return header + "".join(f"   {i}: 00000000:{port:04X} 00000000:0000 {st} 0:0\n"
+                                    for i, (st, port) in enumerate(rows))
+        (self.proc / "net" / "tcp").write_text(table(tcp), encoding="ascii")
+        (self.proc / "net" / "udp").write_text(table(udp), encoding="ascii")
+        if tcp6 is not None:
+            (self.proc / "net" / "tcp6").write_text(table(tcp6), encoding="ascii")
+
+    def record(self, listeners=("tcp:80", "tcp:443"), **override):
+        rec = {"pid": self.PID, "starttime": self.START, "listeners": list(listeners), "written_utc": "1.0", **override}
+        (self.state / common.READY_FILE).write_text(json.dumps(rec), encoding="utf-8")
+
+    def check(self, expected=("tcp:80", "tcp:443")):
+        return common.readiness(self.state, expected, proc_root=self.proc)
+
+    def test_ready_fixture_reports_its_process_identity(self):
+        self.record()
+        self.assertEqual(self.check(), {"ready": True, "reason": None, "identity": f"{self.PID}:{self.START}"})
+
+    def test_missing_or_invalid_record_is_not_ready(self):
+        self.assertEqual(self.check()["reason"], "no ready record")
+        for bad in ("not json", json.dumps([1]), json.dumps({"pid": 7})):
+            (self.state / common.READY_FILE).write_text(bad, encoding="utf-8")
+            self.assertEqual(self.check()["reason"], "ready record invalid", bad)
+        for override in ({"pid": True}, {"pid": 0}, {"starttime": None}, {"listeners": "tcp:80"},
+                         {"listeners": ["tcp:0"]}, {"listeners": ["sctp:80"]}):
+            with self.subTest(override=override):
+                self.record(**override)
+                self.assertEqual(self.check(), {"ready": False, "reason": "ready record invalid", "identity": None})
+        self.record(extra=1)
+        self.assertFalse(self.check()["ready"])
+
+    def test_listeners_must_equal_the_expected_set(self):
+        self.record(listeners=("tcp:80",))
+        self.assertIn("differ", self.check()["reason"])
+        self.record(listeners=("tcp:80", "tcp:443", "tcp:8080"))
+        self.assertIn("differ", self.check()["reason"])
+        self.assertEqual(self.check(expected=())["reason"], "no expected listeners given")
+
+    def test_dead_stale_or_foreign_process_is_not_ready(self):
+        self.record(pid=99)
+        self.assertEqual(self.check()["reason"], "fixture process not running")
+        self.record(starttime=self.START - 1)                  # a record left by an earlier process
+        self.assertIn("stale", self.check()["reason"])
+        self.process(self.PID, self.START, module="http.server")
+        self.record()
+        self.assertEqual(self.check()["reason"], "recorded process is not a lab fixture")
+
+    def test_every_expected_port_must_be_listening_in_proc(self):
+        self.record(listeners=("tcp:80", "tcp:8080"))
+        self.assertEqual(self.check(("tcp:80", "tcp:8080"))["reason"], "not listening: tcp:8080")   # 01 = ESTABLISHED
+        self.record(listeners=("udp:53", "tcp:53"))
+        self.assertEqual(self.check(("udp:53", "tcp:53"))["reason"], "not listening: tcp:53")
+        self.net(tcp=[("0A", 80)], udp=[("07", 53)], tcp6=[("0A", 53)])
+        self.assertTrue(self.check(("udp:53", "tcp:53"))["ready"])
+
+    def test_write_ready_records_pid_start_time_and_listeners(self):
+        self.process(os.getpid(), 4242)
+        rec = common.write_ready(self.state, [("tcp", 443), ("tcp", 80)], proc_root=self.proc, clock=lambda: 3.0)
+        self.assertEqual(rec, {"pid": os.getpid(), "starttime": 4242, "listeners": ["tcp:443", "tcp:80"],
+                               "written_utc": "3.000000"})
+        self.assertEqual(json.loads((self.state / common.READY_FILE).read_text("utf-8")), rec)
+
+    def test_ctl_ready_cli(self):
+        self.record()
+        out = []
+        with mock.patch("builtins.print", out.append), \
+                mock.patch.object(ctl, "readiness", lambda d, e: common.readiness(d, e, proc_root=self.proc)):
+            self.assertEqual(ctl.main(["ready", "--state-dir", str(self.state), "--expect", "tcp:80",
+                                       "--expect", "tcp:443"]), 0)
+            self.assertEqual(ctl.main(["ready", "--state-dir", str(self.state), "--expect", "tcp:x"]), 2)
+        self.assertTrue(json.loads(out[0])["ready"])
+        self.assertIn("error", json.loads(out[1]))
+
+    def test_fixtures_write_the_ready_record_only_after_serving_threads_start(self):
+        events = []
+
+        class FakeServer:
+            def __init__(self, address, handler):
+                self.address, self.socket = address, None
+            def serve_forever(self):
+                pass
+
+        class FakeThread:
+            def __init__(self, target, daemon):
+                pass
+            def start(self):
+                events.append("start")
+            def join(self):
+                events.append("join")
+
+        def fake_ready(state_dir, listeners):
+            events.append(("ready", tuple(sorted(tuple(l) for l in listeners))))
+
+        state = SimpleNamespace(dir=self.state)
+        spec = {"listeners": [{"port": 443, "mode": "http", "cert": None}, {"port": 80, "mode": "http", "cert": None}]}
+        cases = [
+            (http_fixture, lambda: http_fixture.serve(spec, state, "/certs"), (("tcp", 80), ("tcp", 443))),
+            (dns_fixture, lambda: dns_fixture.serve({}, state, port=53), (("tcp", 53), ("udp", 53))),
+            (honeypot, lambda: honeypot.serve(state, tcp_ports=(22, 80)), (("tcp", 22), ("tcp", 80), ("udp", 53))),
+        ]
+        for module, run, listeners in cases:
+            with self.subTest(module=module.__name__):
+                events.clear()
+                with mock.patch.object(module, "write_ready", fake_ready), \
+                        mock.patch.object(module.threading, "Thread", FakeThread), \
+                        mock.patch.object(http_fixture, "ThreadingHTTPServer", FakeServer), \
+                        mock.patch.object(module.socketserver, "ThreadingTCPServer", FakeServer), \
+                        mock.patch.object(module.socketserver, "ThreadingUDPServer", FakeServer):
+                    run()
+                ready_at = next(i for i, e in enumerate(events) if isinstance(e, tuple))
+                self.assertEqual(events[ready_at], ("ready", listeners))
+                self.assertTrue(all(e == "start" for e in events[:ready_at]) and events[:ready_at])
+                self.assertTrue(all(e == "join" for e in events[ready_at + 1:]))
+
+
+class ControllerReadinessTest(unittest.TestCase):
+    """Bounded, fail-closed readiness after recreation (fake Docker, fake clock; no real sleep)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.docker = FakeDocker(self.tmp / "svc")
+        self.now, self.sleeps = [0.0], []
+        self.clock = itertools.count(T0, 1.0).__next__
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now[0] += seconds
+
+        self.ctrl = lab_mod.Controller(_manifest(), self.docker, local_dir=self.tmp / "local",
+                                       facts=lambda sid: {"target_ids": ["form-rich"], "max_requests": 2, "runs": 2},
+                                       clock=lambda: float(self.clock()), monotonic=lambda: self.now[0], sleep=sleep)
+        patcher = mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def answer(ready, reason=None, identity=None):
+        return json.dumps({"ready": ready, "reason": reason, "identity": identity})
+
+    def ready_calls(self):
+        return [c for c in self.docker.calls if c[0] == "exec" and "ready" in c]
+
+    def test_expected_listeners_come_from_the_fixture_spec_not_the_raw_ports(self):
+        m = _manifest()
+        self.assertEqual(lab_mod.expected_listeners(m, "form-rich"), ("tcp:80",))       # raw.tcp 21… stay closed
+        self.assertEqual(lab_mod.expected_listeners(m, "lab-dns"), ("tcp:53", "udp:53"))
+        self.assertEqual(lab_mod.expected_listeners(m, "ns1"), ("tcp:53", "udp:53"))
+        hp = lab_mod.expected_listeners(m, "honeypot")
+        self.assertIn("udp:53", hp)
+        self.assertEqual({e for e in hp if e.startswith("tcp:")}, {f"tcp:{p}" for p in honeypot.DEFAULT_TCP_PORTS})
+        with self.assertRaises(lab_mod.FixtureNotReady):
+            lab_mod.expected_listeners(m, "no-such-service")
+        for service in self.ctrl.lab_services():
+            self.assertTrue(lab_mod.expected_listeners(m, service), service)
+
+    def test_ready_at_once_uses_a_bounded_exec(self):
+        self.docker.ready_script["form-rich"] = [self.answer(True, identity="1:5")]
+        self.assertEqual(self.ctrl.wait_ready("form-rich"), "1:5")
+        call = self.ready_calls()[0]
+        self.assertEqual(call[call.index("--expect") + 1], "tcp:80")
+        self.assertEqual(self.docker.exec_timeouts, [lab_mod.READY_EXEC_TIMEOUT_S])
+        self.assertEqual(self.sleeps, [])
+
+    def test_transient_answers_are_retried_until_ready(self):
+        self.docker.ready_script["form-rich"] = [
+            "", DockerError("exec failed"), self.answer(False, "no ready record"),
+            self.answer(False, "not listening: tcp:80"), self.answer(True, identity="1:9")]
+        self.assertEqual(self.ctrl.wait_ready("form-rich"), "1:9")
+        self.assertEqual(self.sleeps, [lab_mod.READY_POLL_S] * 4)
+
+    def test_never_ready_fails_closed_within_the_deadline(self):
+        self.docker.ready_script["form-rich"] = [self.answer(False, "not listening: tcp:80")]
+        with self.assertRaisesRegex(lab_mod.FixtureNotReady, "not listening: tcp:80"):
+            self.ctrl.wait_ready("form-rich")
+        self.assertLessEqual(self.now[0], lab_mod.READY_DEADLINE_S)
+        self.assertLessEqual(len(self.ready_calls()), lab_mod.READY_MAX_ATTEMPTS)
+        self.assertTrue(issubclass(lab_mod.FixtureNotReady, protocol.EvidenceError))
+
+    def test_attempts_are_bounded_even_if_the_clock_does_not_advance(self):
+        self.ctrl.sleep = self.sleeps.append                      # monotonic stays at 0
+        self.docker.ready_script["form-rich"] = [DockerError("timed out")]
+        with self.assertRaises(lab_mod.FixtureNotReady):
+            self.ctrl.wait_ready("form-rich")
+        self.assertEqual(len(self.ready_calls()), lab_mod.READY_MAX_ATTEMPTS)
+
+    def test_malformed_or_error_answers_fail_at_once(self):
+        for bad in ("not json", json.dumps({"error": "listener 'tcp:x'"}), json.dumps({"ready": "yes", "reason": None, "identity": None}),
+                    self.answer(True, identity=None), self.answer(True, identity="0:1"), self.answer(True, "x", "1:2"),
+                    self.answer(False, None), self.answer(False, "r", "1:2"),
+                    json.dumps({"ready": True, "reason": None, "identity": "1:2", "extra": 1})):
+            with self.subTest(bad=bad):
+                self.docker.calls.clear()
+                self.docker.ready_script["form-rich"] = [bad]
+                with self.assertRaises(lab_mod.FixtureNotReady):
+                    self.ctrl.wait_ready("form-rich")
+                self.assertEqual(len(self.ready_calls()), 1)
+
+    def test_recreated_target_is_armed_only_after_readiness(self):
+        self.ctrl.start_run(RUN_ID, DIGEST, {"password_kv": "password=C1"}, DIGEST)
+        self.ctrl.before_scenario("XX-01", 1)
+        calls = [c for c in self.docker.calls if "form-rich" in c]
+        ops = [("up" if c[0] == "up" else c[3 + 3]) for c in calls]    # exec -T <svc> python -m mod <op>
+        self.assertEqual(ops, ["drain", "up", "ready", "state", "arm"])
+
+    def test_not_ready_target_is_never_armed_and_the_run_records_it(self):
+        self.ctrl.start_run(RUN_ID, DIGEST, {"password_kv": "password=C1"}, DIGEST)
+        self.docker.ready_script["form-rich"] = [self.answer(False, "no ready record")]
+        with self.assertRaises(lab_mod.FixtureNotReady):
+            self.ctrl.before_scenario("XX-01", 1)
+        self.assertFalse(any("arm" in c for c in self.docker.calls if "form-rich" in c))
+        records = Journal(self.tmp / "local" / "journals" / f"{RUN_ID}.jsonl").records()
+        self.assertEqual([r["service"] for r in records if r["event"] == "not_ready"], ["form-rich"])
+        self.docker.calls.clear()
+        out = cmailbox.dispatch(self.ctrl, {"seq": 9, "op": "before_scenario",
+                                            "args": {"scenario_id": "XX-01", "pass_no": 1}}, DIGEST)
+        self.assertFalse(out["ok"])                                # the harness sees a refusal → INVALID
+
+    def test_ready_answer_from_the_process_before_recreation_fails(self):
+        self.ctrl.start_run(RUN_ID, DIGEST, {"password_kv": "password=C1"}, DIGEST)
+        self.docker.ready_script["form-rich"] = [self.answer(True, identity="1:77")]
+        b = self.ctrl.before_scenario("XX-01", 1)
+        self.ctrl.after_scenario(protocol.Binding(**b.binding))
+        with self.assertRaisesRegex(lab_mod.FixtureNotReady, "before the recreation"):
+            self.ctrl.before_scenario("XX-01", 2)
+
+    def test_bring_up_waits_for_every_fixture_and_tears_down_on_failure(self):
+        identities = self.ctrl.bring_up([])
+        self.assertEqual(sorted(identities), sorted(self.ctrl.lab_services()))
+        self.assertIn("lab-dns", identities)
+        self.assertIn("honeypot", identities)
+        self.docker.calls.clear()
+        self.docker.ready_script["honeypot"] = [self.answer(False, "not listening: udp:53")]
+        with self.assertRaisesRegex(lab_mod.ControllerRefused, "torn down"):
+            self.ctrl.bring_up([])
+        self.assertEqual(self.docker.calls[-1][:2], ("down", "-v"))
+        with self.assertRaises(lab_mod.ControllerRefused):
+            self.ctrl.bring_up(["unpinned images"])                # pre-checks still come first
+
+
+class HostRoutesCommandTest(unittest.TestCase):
+    """The route table read for `up` (no command is executed: the runner is a fake)."""
+
+    def test_failed_route_command_is_not_proof_of_isolation(self):
+        from validation_lab.controller import __main__ as cmain
+        ok = lambda argv, **kw: SimpleNamespace(returncode=0, stdout="10.9.0.0/24 dev eth1 scope link\n")
+        failed = lambda argv, **kw: SimpleNamespace(returncode=1, stdout="")
+
+        def missing(argv, **kw):
+            raise FileNotFoundError(argv[0])
+
+        def hung(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+        with mock.patch.object(cmain.platform, "system", lambda: "Linux"):
+            self.assertEqual([str(n) for n in cmain.host_routes(ok)], ["10.9.0.0/24"])
+            for runner in (failed, missing, hung):
+                self.assertIsNone(cmain.host_routes(runner))
+
+
 class DockerCliTest(unittest.TestCase):
 
     def test_allowlist_and_forbidden_options(self):
@@ -613,6 +943,26 @@ class DockerCliTest(unittest.TestCase):
                     ("system", "prune"), ()):
             with self.subTest(bad=bad), self.assertRaises(DockerError):
                 cli.run(*bad)
+
+    def test_per_call_timeout_and_timeout_expiry_is_a_docker_error(self):
+        seen = []
+
+        def runner(argv, **kw):
+            seen.append(kw["timeout"])
+            if kw["timeout"] == 1:
+                raise subprocess.TimeoutExpired(argv, 1)
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        cli = DockerCLI(runner=runner, timeout=600)
+        # Regression: `compose exec` (every ctl, mailbox and capture read) was missing from the
+        # allowlist, so a real DockerCLI refused it; only the fake Docker hid that.
+        self.assertEqual(cli.exec("form-rich", "true", check=False, timeout=10), "ok")
+        with self.assertRaises(DockerError):
+            cli.exec("form-rich", "--privileged", "true")
+        cli.compose("ps")
+        self.assertEqual(seen, [10, 600])
+        with self.assertRaisesRegex(DockerError, "timed out"):
+            cli.exec("form-rich", "true", timeout=1)
 
 
 # --- 5. compose isolation rules ---

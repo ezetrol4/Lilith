@@ -4,7 +4,8 @@
     python -m validation_lab.controller render-compose           # regenerate compose from targets.toml
     python -m validation_lab.controller freeze <manifest-dir>    # write manifest.lock (CHANGES.md entry required)
     python -m validation_lab.controller prepare                  # acquisition/build phase (refused while unpinned)
-    python -m validation_lab.controller up | down                # LAB-5 isolation dry run only (no scans)
+    python -m validation_lab.controller up | down                # LAB-5 isolation dry run only (no scans);
+                                                                 # `up` waits for every fixture to be ready, else tears down
     python -m validation_lab.controller run ...                  # refused until LAB-5 sign-off
 
 Exit codes: 0 ok, 2 refused / problems found, 3 not ready (e.g. images unpinned).
@@ -46,12 +47,17 @@ def static_problems() -> list[str]:
     return problems
 
 
-def host_routes(runner=subprocess.run) -> list:
-    if platform.system() == "Windows":
-        out = runner(["route", "print", "-4"], capture_output=True, text=True, check=False, shell=False).stdout
-        return hostroutes.parse_windows(out)
-    out = runner(["ip", "-4", "route"], capture_output=True, text=True, check=False, shell=False).stdout
-    return hostroutes.parse_linux(out)
+def host_routes(runner=subprocess.run) -> list | None:
+    """The host's IPv4 routes, or None if the route command failed (treated as not isolated)."""
+    try:
+        if platform.system() == "Windows":
+            result = runner(["route", "print", "-4"], capture_output=True, text=True, check=False, shell=False,
+                            timeout=30)
+            return hostroutes.parse_windows(result.stdout) if result.returncode == 0 else None
+        result = runner(["ip", "-4", "route"], capture_output=True, text=True, check=False, shell=False, timeout=30)
+        return hostroutes.parse_linux(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def main(argv=None) -> int:
@@ -119,11 +125,13 @@ def main(argv=None) -> int:
                 if (LOCAL / "prepared.json").is_file() else {}
             current = {name: docker.run("image", "inspect", "--format", "{{.Id}}", f"lilith-lab/{name}:lab4",
                                         check=False).strip() for name in prepared}
+            routes = host_routes()
             problems = controller.precheck(
                 lock_images=images, static_problems=static_problems(),
-                route_overlaps=hostroutes.overlaps([manifest.lab_subnet, manifest.forbidden_subnet], host_routes()),
-                prepared_ok=bool(prepared) and current == prepared)
-            controller.execute(controller.up_plan(problems))
+                route_overlaps=hostroutes.overlaps([manifest.lab_subnet, manifest.forbidden_subnet], routes or []),
+                prepared_ok=bool(prepared) and current == prepared,
+                host_default_route=routes is None or hostroutes.has_default_route(routes))
+            controller.bring_up(problems)          # waits for readiness; tears down and refuses otherwise
             return EXIT_OK
         controller.execute(controller.down_plan())
         return EXIT_OK

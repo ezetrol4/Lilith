@@ -6,7 +6,8 @@ Nothing here starts the lab on import or in tests; every Docker call goes throug
 Evidence flow for one scenario pass (architecture.md §4.4 steps 2–4):
 
 1. `before_scenario`: for each authorized target — drain and check that nothing touched it while
-   it was disarmed, recreate the container (RECREATE reset), take the application-state digest,
+   it was disarmed, recreate the container (RECREATE reset), wait until the new fixture process is
+   ready (`wait_ready`: bounded, fail closed), take the application-state digest,
    then arm it with a fresh epoch (nonce, epoch key, lab-side request budget, canaries). Lab DNS
    is armed with the same nonce (infrastructure cap); the honeypot is armed with budget 0.
 2. `drain_requests` (after each scanner): verify each target's complete HMAC chain and attribute
@@ -38,6 +39,14 @@ STATE_DIR = "/run/lab"
 CTL = ("python", "-m", "validation_lab.fixtures.ctl")
 LAB_DNS_SERVICE = "lab-dns"
 LAB_DNS_QUERY_CAP = 2000
+# Readiness after `compose up` / `--force-recreate` (wait_ready). Bounded: at most
+# READY_MAX_ATTEMPTS `ctl ready` execs, each limited to READY_EXEC_TIMEOUT_S, no new attempt after
+# READY_DEADLINE_S; worst case about READY_DEADLINE_S + READY_EXEC_TIMEOUT_S. Not settings.
+READY_DEADLINE_S = 30.0
+READY_POLL_S = 0.5
+READY_EXEC_TIMEOUT_S = 10.0
+READY_MAX_ATTEMPTS = 60
+_READY_IDENTITY = re.compile(r"^[1-9]\d*:\d+$")
 _RUN_ID = re.compile(r"^run-\d{8}T\d{6}Z-[0-9a-f]{8}$")
 # LAB-5 must record a verified isolation dry run before any scan may execute. Not a setting:
 # changing it is a reviewed code change (architecture.md §6.5, §11).
@@ -48,6 +57,48 @@ BUILD_TARGETS = ("certgen", "fixture", "harness", "capture")
 
 class ControllerRefused(Exception):
     pass
+
+
+class FixtureNotReady(EvidenceError):
+    """A fixture did not become ready in time, or its readiness answer cannot be trusted. Fails the
+    scenario (the mailbox reports the refusal; the harness aborts the run as INVALID)."""
+
+
+def expected_listeners(manifest, service: str) -> tuple[str, ...]:
+    """The listeners a fixture service must have, from its own reviewed spec (never from the
+    manifest's raw ports, which include ports that must stay closed)."""
+    from validation_lab.fixtures import honeypot, http_fixture        # stdlib only; no Lilith
+    from .compose import SPECS_DIR, ZONES_DIR
+    if service in {hp.id for hp in manifest.honeypots}:
+        listeners = honeypot.expected_listeners()
+    elif service == LAB_DNS_SERVICE or (ZONES_DIR / f"{service}.toml").is_file():
+        listeners = [("tcp", 53), ("udp", 53)]
+    elif (SPECS_DIR / f"{service}.toml").is_file():
+        listeners = http_fixture.expected_listeners(http_fixture.load_spec(SPECS_DIR / f"{service}.toml"))
+    else:
+        raise FixtureNotReady(f"{service}: no fixture spec, zone or honeypot to derive listeners from")
+    if not listeners:
+        raise FixtureNotReady(f"{service}: the fixture declares no listener")
+    return tuple(sorted(f"{proto}:{port}" for proto, port in listeners))
+
+
+def parse_ready(service: str, out: str):
+    """None for a transient answer (no output: the container or exec is not up yet); otherwise the
+    validated status. Anything malformed or an explicit ctl error fails at once."""
+    if not (out or "").strip():
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        raise FixtureNotReady(f"{service}: ctl ready returned no JSON") from None
+    if not isinstance(data, dict) or set(data) != {"ready", "reason", "identity"} or not isinstance(data["ready"], bool):
+        raise FixtureNotReady(f"{service}: ctl ready answer is malformed")
+    if data["ready"]:
+        if data["reason"] is not None or not (isinstance(data["identity"], str) and _READY_IDENTITY.fullmatch(data["identity"])):
+            raise FixtureNotReady(f"{service}: ctl ready answer is malformed")
+    elif not isinstance(data["reason"], str) or data["identity"] is not None:
+        raise FixtureNotReady(f"{service}: ctl ready answer is malformed")
+    return data
 
 
 def _derive(run_key: bytes, label: str) -> bytes:
@@ -88,8 +139,10 @@ def scenario_facts(manifest_dir, scenario_id: str) -> dict:
 
 class Controller:
     def __init__(self, manifest, docker: DockerCLI, *, local_dir, facts=None, clock=time.time,
-                 token_hex=secrets.token_hex):
+                 token_hex=secrets.token_hex, monotonic=time.monotonic, sleep=time.sleep):
         self.manifest, self.docker, self.clock, self.token_hex = manifest, docker, clock, token_hex
+        self.monotonic, self.sleep = monotonic, sleep
+        self._ready_identity: dict[str, str] = {}      # service -> "pid:starttime" of the last ready process
         self.facts = facts                         # scenario_id -> scenario_facts(...) dict
         self.local_dir = Path(local_dir)          # host-local, git-ignored: prepared.json, journals
         self.run: RunState | None = None
@@ -110,9 +163,15 @@ class Controller:
                          f"validation_lab/images/{name}.Dockerfile", "-t", f"lilith-lab/{name}:lab4", "."))
         return plan
 
-    def precheck(self, *, lock_images, static_problems, route_overlaps, prepared_ok) -> list[str]:
-        """Before `up`. The scenario manifest's freeze is checked when a run starts (`start_run`)."""
+    def precheck(self, *, lock_images, static_problems, route_overlaps, prepared_ok,
+                 host_default_route=True) -> list[str]:
+        """Before `up` (isolated execution phase only). The scenario manifest's freeze is checked
+        when a run starts (`start_run`). `host_default_route` defaults to True (fail closed): the
+        caller must show the host has no IPv4 default route (architecture §4.6)."""
         problems = list(static_problems)
+        if host_default_route:
+            problems.append("host has an IPv4 default route (or its route table could not be read): `up` runs "
+                            "only in the isolated execution phase, on a VM without external network")
         if unpinned(lock_images):
             problems.append(f"unpinned images: {unpinned(lock_images)}")
         problems += route_overlaps
@@ -125,6 +184,17 @@ class Controller:
         if problems:
             raise ControllerRefused("pre-checks failed: " + "; ".join(problems))
         return [("compose", "up", "-d", "--no-build", "--pull", "never")]
+
+    def bring_up(self, problems) -> dict:
+        """LAB-5 `up`: start the lab (offline: no build, no pull), then wait until every fixture is
+        ready. If any fixture is not ready, the lab is torn down again (fail closed: nothing is
+        left running half-started) and the step is refused."""
+        self.execute(self.up_plan(problems))
+        try:
+            return self.wait_all_ready()
+        except FixtureNotReady as exc:
+            self.execute(self.down_plan())
+            raise ControllerRefused(f"lab torn down: {exc}") from exc
 
     def down_plan(self) -> list[tuple]:
         return [("compose", "down", "-v", "--remove-orphans")]
@@ -185,6 +255,59 @@ class Controller:
             raise EvidenceError(f"{service}: ctl {command} refused")
         return data
 
+    # --- readiness -----------------------------------------------------------------------------
+
+    def wait_ready(self, service: str, previous_identity: str | None = None) -> str:
+        """Polls `ctl ready` (Docker API; no network probe) until the fixture is ready. Bounded by
+        READY_DEADLINE_S / READY_MAX_ATTEMPTS / READY_EXEC_TIMEOUT_S. A ready answer from the
+        process that existed before a recreation (`previous_identity`) means the container was not
+        recreated: that fails at once, as does a malformed answer. Returns the process identity."""
+        expect = [arg for listener in expected_listeners(self.manifest, service) for arg in ("--expect", listener)]
+        deadline = self.monotonic() + READY_DEADLINE_S
+        last, attempts = "no answer", 0
+        while attempts < READY_MAX_ATTEMPTS:
+            attempts += 1
+            try:
+                out = self.docker.exec(service, *CTL, "ready", "--state-dir", STATE_DIR, *expect,
+                                       check=False, timeout=READY_EXEC_TIMEOUT_S)
+            except DockerError:
+                out, last = "", "docker exec failed or timed out"
+            try:
+                status = parse_ready(service, out)
+            except FixtureNotReady as exc:
+                self._note_not_ready(service, str(exc), attempts)
+                raise
+            if status is not None and status["ready"]:
+                if previous_identity is not None and status["identity"] == previous_identity:
+                    reason = f"{service}: ready answer comes from the process before the recreation"
+                    self._note_not_ready(service, reason, attempts)
+                    raise FixtureNotReady(reason)
+                self._ready_identity[service] = status["identity"]
+                return status["identity"]
+            if status is not None:
+                last = status["reason"][:200]
+            if self.monotonic() + READY_POLL_S >= deadline:
+                break
+            self.sleep(READY_POLL_S)
+        reason = f"{service}: not ready after {attempts} attempt(s) within {READY_DEADLINE_S:g}s ({last})"
+        self._note_not_ready(service, reason, attempts)
+        raise FixtureNotReady(reason)
+
+    def lab_services(self) -> list[str]:
+        """Every fixture service the controller must see ready after `up`."""
+        services = [LAB_DNS_SERVICE]
+        services += sorted({t.service for t in self.manifest.targets if t.service and t.provenance == "FIXTURE"})
+        services += [hp.id for hp in self.manifest.honeypots]
+        return services
+
+    def wait_all_ready(self) -> dict:
+        return {service: self.wait_ready(service) for service in self.lab_services()}
+
+    def _note_not_ready(self, service, reason, attempts) -> None:
+        if self.run is not None:
+            self.run.journal.append({"event": "not_ready", "service": service, "reason": reason,
+                                     "attempts": attempts, "t": self.clock()})
+
     def _arm(self, service, binding, max_requests):
         run = self.run
         record = {"run_id": binding.run_id, "manifest_sha256": binding.manifest_sha256,
@@ -235,6 +358,7 @@ class Controller:
         for tid, service in self._services(target_ids):
             unarmed += len(self._ctl(service, "drain")["unarmed"])
             self.docker.compose("up", "-d", "--no-deps", "--force-recreate", "--no-build", "--pull", "never", service)
+            self.wait_ready(service, previous_identity=self._ready_identity.get(service))
             digest = self._ctl(service, "state")["digest"]
             self._arm(service, binding, max_requests)
             targets[tid] = {"state_digest": digest, "max_requests": max_requests, "gate": "fixture"}
@@ -327,4 +451,4 @@ class Controller:
                 self.docker.run(*step)
 
 
-__all__ = ["Controller", "ControllerRefused", "LAB5_ISOLATION_VERIFIED", "DockerError"]
+__all__ = ["Controller", "ControllerRefused", "FixtureNotReady", "LAB5_ISOLATION_VERIFIED", "DockerError"]

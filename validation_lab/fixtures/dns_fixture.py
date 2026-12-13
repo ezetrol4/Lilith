@@ -29,7 +29,7 @@ import dns.rcode
 import dns.rdatatype
 import dns.rrset
 
-from .common import FixtureError, FixtureState
+from .common import FixtureError, FixtureState, write_ready
 
 ZONE = dns.name.from_text("lab.test.")
 RECORD_TYPES = ("A", "AAAA", "TXT", "NS", "CNAME", "MX")
@@ -241,6 +241,7 @@ def serve(zone, state: FixtureState, bind="0.0.0.0", port=53):
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (udp, tcp)]
     for t in threads:
         t.start()
+    write_ready(state.dir, [("udp", port), ("tcp", port)])
     for t in threads:
         t.join()
 

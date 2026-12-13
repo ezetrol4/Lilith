@@ -11,6 +11,11 @@ State lives in one directory per container (a tmpfs, `--state-dir`):
 - `app/`: application state (e.g. recorded form submissions). Its digest is the target state
   digest; it is read only through `ctl state` (Docker API), never over HTTP.
 
+- `ready.json`: written by the fixture itself once every listener is bound and its serving
+  threads have started (process ID, process start time, listeners). `ctl ready` checks it against
+  the live process and the kernel's socket table (`/proc`), never with a network connection: a
+  probe connection would itself be an unarmed contact in the evidence.
+
 Budget gate (enforcement, not a post-hoc check): while armed, the fixture serves at most
 `max_requests` requests per epoch. Every request past the budget, and every request while the
 fixture is not armed, gets no response (the connection is closed) and is logged as refused.
@@ -18,12 +23,19 @@ fixture is not armed, gets no response (the connection is closed) and is logged 
 import hashlib
 import hmac
 import json
+import os
 import threading
 import time
 from pathlib import Path
 
 ARM_FILE = "arm.json"
 LOG_FILE = "log.jsonl"
+READY_FILE = "ready.json"
+PROTOCOLS = ("tcp", "udp")
+FIXTURE_MODULE_PREFIX = "validation_lab.fixtures."
+_READY_KEYS = {"pid", "starttime", "listeners", "written_utc"}
+# /proc/net socket states: TCP 0A = LISTEN; UDP 07 = bound and unconnected (a serving socket).
+_PROC_NET = {"tcp": ("net/tcp", "net/tcp6", "0A"), "udp": ("net/udp", "net/udp6", "07")}
 APP_DIR = "app"
 GENESIS = "genesis"
 _ARM_KEYS = {"run_id", "manifest_sha256", "scenario_id", "pass_no", "nonce", "key", "max_requests",
@@ -71,25 +83,28 @@ class FixtureState:
         (self.dir / APP_DIR).mkdir(exist_ok=True)
         self.clock = clock
         self.lock = threading.Lock()
-        self._arm_mtime = None
+        self._arm_raw = None
         self.arm = None
         self.served = 0
         self.seq, self.last_mac = 0, None
 
     # arming (controller only, via ctl)
     def _reload_arm(self):
+        # Compared by content, not mtime: two arm records written within the filesystem's
+        # timestamp granularity have the same mtime, and a missed re-arm would keep the old
+        # nonce and the spent budget. The record is small; it is read on every request.
         path = self.dir / ARM_FILE
         try:
-            mtime = path.stat().st_mtime_ns
+            raw = path.read_bytes()
         except FileNotFoundError:
-            self.arm, self._arm_mtime = None, None
+            self.arm, self._arm_raw = None, None
             return
-        if mtime != self._arm_mtime:
-            arm = validate_arm(json.loads(path.read_text(encoding="utf-8")))
+        if raw != self._arm_raw:
+            arm = validate_arm(json.loads(raw.decode("utf-8")))
             if self.arm is None or arm["nonce"] != self.arm["nonce"]:
                 self.served, self.seq = 0, 0
                 self.last_mac = genesis_mac(bytes.fromhex(arm["key"]), arm["nonce"])
-            self.arm, self._arm_mtime = arm, mtime
+            self.arm, self._arm_raw = arm, raw
 
     def admit(self) -> str:
         """'served' if the request may be answered, otherwise the refusal reason."""
@@ -145,3 +160,106 @@ def state_digest(state_dir) -> dict:
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+# --- readiness (no network: /proc and the state directory only) ---------------------------------
+
+def parse_listener(text: str) -> tuple[str, int]:
+    """'tcp:443' -> ('tcp', 443); anything else is a FixtureError."""
+    proto, _, port = str(text).partition(":")
+    if proto not in PROTOCOLS or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise FixtureError(f"listener {text!r} is not tcp:<port> or udp:<port>")
+    return proto, int(port)
+
+
+def format_listener(listener) -> str:
+    return f"{listener[0]}:{int(listener[1])}"
+
+
+def process_starttime(proc_root: Path, pid: int):
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks since boot), or None."""
+    try:
+        raw = (Path(proc_root) / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    fields = raw.rpartition(")")[2].split()     # the command name may contain spaces and ')'
+    return int(fields[19]) if len(fields) > 19 and fields[19].isdigit() else None
+
+
+def process_cmdline(proc_root: Path, pid: int) -> list[str]:
+    try:
+        raw = (Path(proc_root) / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def listening_sockets(proc_root: Path) -> frozenset[tuple[str, int]]:
+    """Listening TCP and bound UDP ports in this network namespace, read from /proc/net."""
+    found = set()
+    for proto, (v4, v6, state) in _PROC_NET.items():
+        for name in (v4, v6):
+            try:
+                lines = (Path(proc_root) / name).read_text(encoding="ascii", errors="replace").splitlines()[1:]
+            except OSError:
+                continue                         # IPv6 is disabled in the lab: tcp6/udp6 may be absent
+            for line in lines:
+                cols = line.split()
+                if len(cols) > 3 and cols[3].upper() == state and ":" in cols[1]:
+                    found.add((proto, int(cols[1].rpartition(":")[2], 16)))
+    return frozenset(found)
+
+
+def write_ready(state_dir, listeners, proc_root=Path("/proc"), clock=time.time) -> dict:
+    """Called by a fixture after every listener is bound and its threads have started."""
+    pid = os.getpid()
+    record = {"pid": pid, "starttime": process_starttime(proc_root, pid),
+              "listeners": sorted(format_listener(parse_listener(format_listener(l))) for l in listeners),
+              "written_utc": f"{clock():.6f}"}
+    path = Path(state_dir) / READY_FILE
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    return record
+
+
+def readiness(state_dir, expected, proc_root=Path("/proc")) -> dict:
+    """{'ready', 'reason', 'identity'}. Ready only if the fixture's own record lists exactly the
+    expected listeners, its process is alive, is a lab fixture and started when the record says
+    (a record from an earlier process is stale), and every expected port is listening in the
+    kernel's socket table. Never opens a connection."""
+    expected = frozenset(parse_listener(e) if isinstance(e, str) else (e[0], int(e[1])) for e in expected)
+    if not expected:
+        return {"ready": False, "reason": "no expected listeners given", "identity": None}
+
+    def no(reason):
+        return {"ready": False, "reason": reason, "identity": None}
+
+    path = Path(state_dir) / READY_FILE
+    if not path.is_file():
+        return no("no ready record")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or set(record) != _READY_KEYS:
+            raise ValueError
+        pid, starttime = record["pid"], record["starttime"]
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise ValueError
+        if not isinstance(starttime, int) or isinstance(starttime, bool) or not isinstance(record["listeners"], list):
+            raise ValueError
+        listed = frozenset(parse_listener(l) for l in record["listeners"])
+    except (ValueError, FixtureError, OSError):
+        return no("ready record invalid")
+    if listed != expected:
+        return no("ready record listeners differ from the expected listeners")
+    if process_starttime(proc_root, pid) is None:
+        return no("fixture process not running")
+    if process_starttime(proc_root, pid) != starttime:
+        return no("stale ready record (process start time differs)")
+    cmdline = process_cmdline(proc_root, pid)
+    if not any(part.startswith(FIXTURE_MODULE_PREFIX) for part in cmdline):
+        return no("recorded process is not a lab fixture")
+    missing = sorted(format_listener(l) for l in expected - listening_sockets(proc_root))
+    if missing:
+        return no("not listening: " + ",".join(missing))
+    return {"ready": True, "reason": None, "identity": f"{pid}:{starttime}"}

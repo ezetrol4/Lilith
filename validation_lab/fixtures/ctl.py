@@ -6,6 +6,8 @@ control channel: fixtures serve lab traffic only.
     ctl disarm --state-dir D                  (every further request is refused and logged unarmed)
     ctl drain  --state-dir D                  (prints log.jsonl and unarmed.jsonl as one JSON object)
     ctl state  --state-dir D                  (prints the application state digest)
+    ctl ready  --state-dir D --expect tcp:80 [--expect udp:53 …]
+                                              (readiness from ready.json + /proc; no connection)
 """
 import argparse
 import json
@@ -13,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-from .common import APP_DIR, ARM_FILE, LOG_FILE, FixtureError, state_digest, validate_arm
+from .common import APP_DIR, ARM_FILE, LOG_FILE, FixtureError, readiness, state_digest, validate_arm
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -49,8 +51,9 @@ def drain(state_dir: Path) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="ctl")
-    parser.add_argument("command", choices=("arm", "disarm", "drain", "state"))
+    parser.add_argument("command", choices=("arm", "disarm", "drain", "state", "ready"))
     parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--expect", action="append", default=[])
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir)
     try:
@@ -60,6 +63,8 @@ def main(argv=None) -> int:
             result = disarm(state_dir)
         elif args.command == "drain":
             result = drain(state_dir)
+        elif args.command == "ready":
+            result = readiness(state_dir, args.expect)
         else:
             result = state_digest(state_dir)
     except (FixtureError, ValueError) as exc:

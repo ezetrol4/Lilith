@@ -34,6 +34,14 @@ def parse_windows(text: str) -> list[ipaddress.IPv4Network]:
     return networks
 
 
+def has_default_route(host_networks) -> bool:
+    """True if the host routes 0.0.0.0/0 somewhere. The isolated execution phase (architecture
+    §4.6) runs on a VM without external network: a default route there means the phase separation
+    is not in place. An empty or unparsable route table is NOT proof of isolation, so callers
+    must also refuse when the route command itself failed."""
+    return any(net.prefixlen == 0 for net in host_networks)
+
+
 def overlaps(lab_subnets, host_networks) -> list[str]:
     """Overlaps with specific host routes. The default route (0.0.0.0/0), host routes for
     multicast/broadcast and loopback are not LAN overlaps and are ignored."""
