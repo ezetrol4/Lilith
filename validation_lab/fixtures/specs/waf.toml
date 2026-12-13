@@ -1,0 +1,140 @@
+# WF-01..06: the plain page is served; the first request with a query or body is blocked.
+# The block depends only on whether a query/body exists, never on its content.
+[fixture]
+name = "waf"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["waf403.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 403
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (403).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 403
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (403).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"
+
+[[vhost]]
+hosts = ["waf406.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 406
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (406).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 406
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (406).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"
+
+[[vhost]]
+hosts = ["waf419.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 419
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (419).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 419
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (419).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"
+
+[[vhost]]
+hosts = ["waf429.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 429
+    headers = { "Content-Type" = "text/html", "Retry-After" = "120" }
+    body = "<html><body>Request blocked by lab WAF (429).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 429
+    headers = { "Content-Type" = "text/html", "Retry-After" = "120" }
+    body = "<html><body>Request blocked by lab WAF (429).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"
+
+[[vhost]]
+hosts = ["waf503ra.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 503
+    headers = { "Content-Type" = "text/html", "Retry-After" = "120" }
+    body = "<html><body>Request blocked by lab WAF (503).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 503
+    headers = { "Content-Type" = "text/html", "Retry-After" = "120" }
+    body = "<html><body>Request blocked by lab WAF (503).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"
+
+[[vhost]]
+hosts = ["waf503.lab.test"]
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 503
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (503).</body></html>"
+    [[vhost.route.case]]
+    has_body = true
+    [vhost.route.case.response]
+    status = 503
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>Request blocked by lab WAF (503).</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/search\" method=\"get\"><input name=\"q\"></form><form action=\"/post\" method=\"post\"><input name=\"msg\"></form></body></html>"

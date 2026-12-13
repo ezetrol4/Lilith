@@ -8,9 +8,9 @@
   network scope (seam check and self-test). Scans nothing.
 - `validate` (LAB-3): validates a manifest directory (`targets.toml` + `scenarios/*.toml`) and
   prints a summary. Opens no socket.
-- `run` (LAB-3): the scenario runner needs controller observers (lab request log, state digests,
-  honeypot and egress counters) that only exist from LAB-4/5, so it refuses (exit 2) before any
-  scan. Every failure exits non-zero (fail closed).
+- `run`: refused (exit 2) before any scan until LAB-5 has verified isolation. The runner needs the
+  LAB-4 controller's sealed evidence (mailbox observers) and a frozen manifest. Every failure exits
+  non-zero (fail closed).
 
 Exit codes: 0 passed, 2 refused, 3 aborted.
 """
@@ -28,7 +28,7 @@ def main(argv=None) -> int:
     pre.add_argument("targets", nargs="+", metavar="target-id")
     val = sub.add_parser("validate", help="validate a manifest directory; scan nothing")
     val.add_argument("manifest_dir")
-    run = sub.add_parser("run", help="run scenarios (refused until the LAB-4/5 controller exists)")
+    run = sub.add_parser("run", help="run scenarios (refused until LAB-5 has verified isolation)")
     run.add_argument("manifest_dir")
     run.add_argument("--scenario", action="append", default=[])
     run.add_argument("--evidence", required=True)
@@ -53,9 +53,12 @@ def main(argv=None) -> int:
             print(f"manifest {manifest.manifest_version} valid: {len(manifest.targets)} targets, "
                   f"{len(manifest.scenarios)} scenarios {dict(sorted(modes.items()))}, sha256 {manifest.digest}")
         else:
-            from .harness.runner import RunContext, run_lab
-            manifest = _load_directory(args.manifest_dir, load_manifest)
-            run_lab(manifest, None, RunContext(), evidence_root=args.evidence, scenario_ids=args.scenario)
+            from .harness.errors import LabConfigurationError
+            _load_directory(args.manifest_dir, load_manifest)
+            # Scans need the host-side controller (mailbox observers, sealed evidence) and an
+            # isolation dry run verified in LAB-5; until then this command refuses before any scan.
+            raise LabConfigurationError("scans are refused until LAB-5 has verified isolation; runs are "
+                                        "driven by the host-side controller (python -m validation_lab.controller)")
     except LabAbort as exc:
         print(f"LAB ABORT: {exc}", file=sys.stderr)
         return EXIT_ABORT

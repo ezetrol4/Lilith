@@ -1,0 +1,13 @@
+# Upstream images, pinned by registry digest (architecture §4.2, threat T6). LAB-4 status: UNPINNED.
+#
+# A digest is recorded only from the registry by the operator on an acquisition host, never
+# guessed (validation_lab/README.md, "Image acquisition"). Every controller step that pulls,
+# builds or starts anything refuses while a digest is UNPINNED. Lab images (lilith-lab/*) are
+# built locally from this base by `controller prepare`; their image IDs are recorded host-locally.
+lock_version = 1
+
+[[image]]
+name = "python"
+ref = "python:3.15.2-slim"
+digest = "UNPINNED"
+purpose = "base for every lab image (fixtures, lab DNS, NS, honeypot, harness, certgen, capture)"

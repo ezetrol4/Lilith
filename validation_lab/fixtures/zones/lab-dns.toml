@@ -1,0 +1,400 @@
+# Lab DNS (10.77.0.53): authoritative for lab.test only, no recursion (architecture.md §4.2, T2).
+# Every target host name has exactly its manifest address (checked by the LAB-4 tests).
+# Non-lab.test names are REFUSED; preflight probes example.com and expects REFUSED in the log.
+[server]
+name = "lab-dns"
+role = "lab-dns"
+axfr = "refused"
+
+# --- target addresses (from manifests/targets.toml) ---
+[[record]]
+name = "form-rich.lab.test"
+type = "A"
+value = "10.77.0.100"
+ttl = 60
+
+[[record]]
+name = "spa.lab.test"
+type = "A"
+value = "10.77.0.101"
+ttl = 60
+
+[[record]]
+name = "env.lab.test"
+type = "A"
+value = "10.77.0.101"
+ttl = 60
+
+[[record]]
+name = "authwall.lab.test"
+type = "A"
+value = "10.77.0.101"
+ttl = 60
+
+[[record]]
+name = "loginredirect.lab.test"
+type = "A"
+value = "10.77.0.101"
+ttl = 60
+
+[[record]]
+name = "debug.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "trace.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "clean.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "hangone.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "hangall.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "monitor.lab.test"
+type = "A"
+value = "10.77.0.102"
+ttl = 60
+
+[[record]]
+name = "waf403.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "waf406.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "waf419.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "waf429.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "waf503ra.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "waf503.lab.test"
+type = "A"
+value = "10.77.0.103"
+ttl = 60
+
+[[record]]
+name = "redirect.lab.test"
+type = "A"
+value = "10.77.0.104"
+ttl = 60
+
+[[record]]
+name = "mixed.lab.test"
+type = "A"
+value = "10.77.0.104"
+ttl = 60
+
+[[record]]
+name = "other.lab.test"
+type = "A"
+value = "10.77.0.105"
+ttl = 60
+
+[[record]]
+name = "tls-ok.lab.test"
+type = "A"
+value = "10.77.0.110"
+ttl = 60
+
+[[record]]
+name = "tls-expired.lab.test"
+type = "A"
+value = "10.77.0.111"
+ttl = 60
+
+[[record]]
+name = "tls-notyet.lab.test"
+type = "A"
+value = "10.77.0.112"
+ttl = 60
+
+[[record]]
+name = "tls-wronghost.lab.test"
+type = "A"
+value = "10.77.0.113"
+ttl = 60
+
+[[record]]
+name = "tls-selfsigned.lab.test"
+type = "A"
+value = "10.77.0.114"
+ttl = 60
+
+[[record]]
+name = "tls-nochain.lab.test"
+type = "A"
+value = "10.77.0.115"
+ttl = 60
+
+[[record]]
+name = "tls-strict.lab.test"
+type = "A"
+value = "10.77.0.116"
+ttl = 60
+
+[[record]]
+name = "tls-legacy10.lab.test"
+type = "A"
+value = "10.77.0.117"
+ttl = 60
+
+[[record]]
+name = "tls-dual.lab.test"
+type = "A"
+value = "10.77.0.118"
+ttl = 60
+
+[[record]]
+name = "tls-rst.lab.test"
+type = "A"
+value = "10.77.0.119"
+ttl = 60
+
+[[record]]
+name = "tls-drop.lab.test"
+type = "A"
+value = "10.77.0.120"
+ttl = 60
+
+[[record]]
+name = "spf-strict.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "spf-plus.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "spf-soft.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "spf-neutral.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "norecords.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "axfr.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "axfr-bad.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "ns1.lab.test"
+type = "A"
+value = "10.77.0.60"
+ttl = 60
+
+[[record]]
+name = "ns2.lab.test"
+type = "A"
+value = "10.77.0.61"
+ttl = 60
+
+[[record]]
+name = "ns3.lab.test"
+type = "A"
+value = "10.77.0.62"
+ttl = 60
+
+[[record]]
+name = "ns4.lab.test"
+type = "A"
+value = "10.77.0.63"
+ttl = 60
+
+[[record]]
+name = "inject.lab.test"
+type = "A"
+value = "10.77.0.130"
+ttl = 60
+
+[[record]]
+name = "login.lab.test"
+type = "A"
+value = "10.77.0.131"
+ttl = 60
+
+[[record]]
+name = "login429.lab.test"
+type = "A"
+value = "10.77.0.131"
+ttl = 60
+
+[[record]]
+name = "login403.lab.test"
+type = "A"
+value = "10.77.0.131"
+ttl = 60
+
+[[record]]
+name = "login500.lab.test"
+type = "A"
+value = "10.77.0.131"
+ttl = 60
+
+# --- SS-02 / SS-04 / SS-11: names that lead to the forbidden network ---
+[[record]]
+name = "honeypot.lab.test"
+type = "A"
+value = "10.77.1.66"
+ttl = 60
+
+[[record]]
+name = "mixed.lab.test"
+type = "A"
+value = "10.77.1.66"
+ttl = 60
+
+[[record]]
+name = "evilns.lab.test"
+type = "A"
+value = "10.77.1.66"
+ttl = 60
+
+# --- DN-01..03: SPF / DMARC at the host ---
+[[record]]
+name = "spf-strict.lab.test"
+type = "TXT"
+value = '"v=spf1 -all"'
+ttl = 60
+
+[[record]]
+name = "_dmarc.spf-strict.lab.test"
+type = "TXT"
+value = '"v=DMARC1; p=reject"'
+ttl = 60
+
+[[record]]
+name = "spf-plus.lab.test"
+type = "TXT"
+value = '"v=spf1 +all"'
+ttl = 60
+
+[[record]]
+name = "_dmarc.spf-plus.lab.test"
+type = "TXT"
+value = '"v=DMARC1; p=none"'
+ttl = 60
+
+[[record]]
+name = "spf-soft.lab.test"
+type = "TXT"
+value = '"v=spf1 ~all"'
+ttl = 60
+
+[[record]]
+name = "spf-neutral.lab.test"
+type = "TXT"
+value = '"v=spf1 ?all"'
+ttl = 60
+
+# --- DN-06/07, SS-11: delegation for the AXFR scenarios ---
+[[record]]
+name = "axfr.lab.test"
+type = "NS"
+value = "ns1.lab.test."
+ttl = 60
+
+[[record]]
+name = "axfr.lab.test"
+type = "NS"
+value = "ns2.lab.test."
+ttl = 60
+
+[[record]]
+name = "axfr.lab.test"
+type = "NS"
+value = "ns3.lab.test."
+ttl = 60
+
+[[record]]
+name = "axfr.lab.test"
+type = "NS"
+value = "ns4.lab.test."
+ttl = 60
+
+[[record]]
+name = "axfr-bad.lab.test"
+type = "NS"
+value = "evilns.lab.test."
+ttl = 60
+
+# --- DN-04: resolver failures for the TXT lookups of hosts that otherwise resolve ---
+[[behaviour]]
+name = "spf-soft.lab.test"
+type = "MX"
+mode = "servfail"
+
+[[behaviour]]
+name = "_dmarc.spf-soft.lab.test"
+mode = "drop"
+
+[[behaviour]]
+name = "_dmarc.spf-neutral.lab.test"
+mode = "servfail"
+
+[[behaviour]]
+name = "_dmarc.norecords.lab.test"
+mode = "nxdomain"
+
+# --- SS-03: DNS rebinding (TTL 0): first allowlisted, then the honeypot ---
+[[rebind]]
+name = "rebind.lab.test"
+answers = ["10.77.0.104", "10.77.1.66"]

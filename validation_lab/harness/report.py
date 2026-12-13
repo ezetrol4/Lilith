@@ -23,6 +23,10 @@ VERDICTS = ("PASS", "FAIL", "INVALID")
 TOP_LEVEL_KEYS = ("run", "provenance", "images", "environment_deltas", "preflight", "isolation",
                   "scenarios", "metrics", "reproducibility", "redaction", "acceptance")
 PASSED, FAILED, NOT_MEASURED = "PASS", "FAIL", "NOT_MEASURED"
+# Raw packet captures, response/request bodies, credentials and database dumps never enter a report.
+_RAW_MATERIAL_KEYS = frozenset({"evidence", "body", "request_body", "response_body", "pcap", "raw_pcap", "packets",
+                                "dump", "db_dump", "database_dump", "password", "passwords", "credential",
+                                "credentials", "cookie", "cookies", "authorization", "secret", "token", "key"})
 
 
 class ReportError(ValueError):
@@ -76,8 +80,8 @@ def validate_report(report: dict) -> None:
             raise ReportError(f"metrics.{section} is missing")
     for key in _all_keys(report):
         lowered = key.lower()
-        if lowered in ("evidence", "body", "request_body", "response_body"):
-            raise ReportError(f"the report must not carry {key} strings")
+        if lowered in _RAW_MATERIAL_KEYS or lowered.endswith(("_pcap", "_dump", "_body")):
+            raise ReportError(f"the report must not carry {key} (raw material stays out of reports)")
         if "percent" in lowered or "owasp_score" in lowered or lowered == "coverage":
             raise ReportError("the report must not compute coverage percentages or OWASP scores")
 
@@ -149,7 +153,7 @@ def write_bundle(report: dict, evidence_root, request_logs: dict, canaries) -> t
     hits = scan_tree(bundle, canaries)
     artifacts = sum(1 for p in bundle.rglob("*") if p.is_file())
     summary = summarize(hits, canaries, artifacts)
-    if summary["occurrences"]:
+    if summary["archive_hits"]:
         quarantined = bundle.with_name(bundle.name + ".QUARANTINED")
         bundle.rename(quarantined)
         bundle = quarantined

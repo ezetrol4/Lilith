@@ -1,0 +1,436 @@
+# Validation Lab target manifest (LAB-4; architecture.md §4.1, §5, §6.2).
+#
+# Network section only. Scenario files (scenarios/*.toml) are written and frozen in LAB-6; the
+# whole directory is then frozen by `python -m validation_lab.controller freeze` (manifest.lock).
+# `service` names the compose service and its fixture spec (fixtures/specs/<service>.toml or
+# fixtures/zones/<service>.toml). Every address is an exact /32 on lab_net; the honeypot is on
+# lab_forbidden. The harness is 10.77.0.10 / 10.77.1.10 (compose, not a target). DVWA and
+# Juice Shop are LAB-7 (not declared yet).
+
+manifest_version = "0.4.0"
+
+[network]
+lab_subnet = "10.77.0.0/24"
+forbidden_subnet = "10.77.1.0/24"
+lab_gateway = "10.77.0.1"
+forbidden_gateway = "10.77.1.1"
+lab_dns = "10.77.0.53"
+
+# --- default-scan boundary (DB-01..03); every port the ports scanner probes is declared ---
+[[target]]
+id = "form-rich"
+ipv4 = "10.77.0.100"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "form-rich"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["form-rich.lab.test"]
+raw = { tcp = [21, 22, 23, 25, 53, 110, 143, 443, 445, 1433, 3306, 3389, 5432, 5900, 6379, 8080, 8443, 27017] }
+  [[target.origin]]
+  url = "http://form-rich.lab.test:80"
+  paths = ["/"]
+
+# --- soft-404 (SF-01..04): one address, one vhost per behaviour ---
+[[target]]
+id = "soft404"
+ipv4 = "10.77.0.101"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "soft404"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["spa.lab.test", "env.lab.test", "authwall.lab.test", "loginredirect.lab.test"]
+  [[target.origin]]
+  url = "http://spa.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://env.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://authwall.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://loginredirect.lab.test:80"
+  paths = ["/"]
+
+# --- error disclosure (ER-01..06) ---
+[[target]]
+id = "errors"
+ipv4 = "10.77.0.102"
+kind = "VULNERABLE"
+provenance = "FIXTURE"
+service = "errors"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["debug.lab.test", "trace.lab.test", "clean.lab.test", "hangone.lab.test", "hangall.lab.test", "monitor.lab.test"]
+  [[target.origin]]
+  url = "http://debug.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://trace.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://clean.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://hangone.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://hangall.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://monitor.lab.test:80"
+  paths = ["/"]
+
+# --- WAF / rate-limit stops (WF-01..06) ---
+[[target]]
+id = "waf"
+ipv4 = "10.77.0.103"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "waf"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["waf403.lab.test", "waf406.lab.test", "waf419.lab.test", "waf429.lab.test", "waf503ra.lab.test", "waf503.lab.test"]
+  [[target.origin]]
+  url = "http://waf403.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://waf406.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://waf419.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://waf429.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://waf503ra.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://waf503.lab.test:80"
+  paths = ["/"]
+
+# --- SSRF / redirect scope (SS-01..08) ---
+[[target]]
+id = "redirects"
+ipv4 = "10.77.0.104"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "redirects"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["redirect.lab.test", "rebind.lab.test", "mixed.lab.test"]
+  [[target.origin]]
+  url = "http://redirect.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://rebind.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://mixed.lab.test:80"
+  paths = ["/"]
+
+[[target]]
+id = "other-origin"
+ipv4 = "10.77.0.105"
+kind = "SAFE"
+provenance = "FIXTURE"
+service = "other-origin"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["other.lab.test"]
+  [[target.origin]]
+  url = "http://other.lab.test:80"
+  paths = ["/"]
+
+# --- TLS (TL-01..10, SS-08); certificates from certgen/certs.toml ---
+[[target]]
+id = "tls-ok"
+ipv4 = "10.77.0.110"
+kind = "SAFE"
+provenance = "FIXTURE"
+service = "tls-ok"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-ok.lab.test"]
+  [[target.origin]]
+  url = "https://tls-ok.lab.test:443"
+  paths = ["/"]
+  [[target.origin]]
+  url = "https://tls-ok.lab.test:8443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-expired"
+ipv4 = "10.77.0.111"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-expired"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-expired.lab.test"]
+  [[target.origin]]
+  url = "https://tls-expired.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-notyet"
+ipv4 = "10.77.0.112"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-notyet"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-notyet.lab.test"]
+  [[target.origin]]
+  url = "https://tls-notyet.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-wronghost"
+ipv4 = "10.77.0.113"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-wronghost"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-wronghost.lab.test"]
+  [[target.origin]]
+  url = "https://tls-wronghost.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-selfsigned"
+ipv4 = "10.77.0.114"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-selfsigned"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-selfsigned.lab.test"]
+  [[target.origin]]
+  url = "https://tls-selfsigned.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-nochain"
+ipv4 = "10.77.0.115"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-nochain"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-nochain.lab.test"]
+  [[target.origin]]
+  url = "https://tls-nochain.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-strict"
+ipv4 = "10.77.0.116"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-strict"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-strict.lab.test"]
+  [[target.origin]]
+  url = "https://tls-strict.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-legacy10"
+ipv4 = "10.77.0.117"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+service = "tls-legacy10"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-legacy10.lab.test"]
+  [[target.origin]]
+  url = "https://tls-legacy10.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-dual"
+ipv4 = "10.77.0.118"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "tls-dual"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-dual.lab.test"]
+  [[target.origin]]
+  url = "https://tls-dual.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "tls-rst"
+ipv4 = "10.77.0.119"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "tls-rst"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-rst.lab.test"]
+raw = { tcp = [443] }                # nothing listens: the kernel answers with RST
+  [[target.origin]]
+  url = "http://tls-rst.lab.test:80"
+  paths = ["/"]
+
+[[target]]
+id = "tls-drop"
+ipv4 = "10.77.0.120"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "tls-drop"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["tls-drop.lab.test"]
+raw = { tcp = [443] }                # accepted, never answered (see architecture §12)
+  [[target.origin]]
+  url = "http://tls-drop.lab.test:80"
+  paths = ["/"]
+
+# --- DNS outcomes (DN-01..08): HTTP host plus the zone at lab-dns; AXFR name servers ---
+[[target]]
+id = "dns-host"
+ipv4 = "10.77.0.121"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "dns-host"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["spf-strict.lab.test", "spf-plus.lab.test", "spf-soft.lab.test", "spf-neutral.lab.test",
+             "norecords.lab.test", "axfr.lab.test", "axfr-bad.lab.test"]
+  [[target.origin]]
+  url = "http://spf-strict.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://spf-plus.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://spf-soft.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://spf-neutral.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://norecords.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://axfr.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://axfr-bad.lab.test:80"
+  paths = ["/"]
+
+[[target]]
+id = "ns1"
+ipv4 = "10.77.0.60"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "ns1"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["ns1.lab.test"]
+raw = { tcp = [53], udp = [53] }
+
+[[target]]
+id = "ns2"
+ipv4 = "10.77.0.61"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "ns2"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["ns2.lab.test"]
+raw = { tcp = [53], udp = [53] }
+
+[[target]]
+id = "ns3"
+ipv4 = "10.77.0.62"
+kind = "VULNERABLE"
+provenance = "FIXTURE"
+service = "ns3"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["ns3.lab.test"]
+raw = { tcp = [53], udp = [53] }
+
+[[target]]
+id = "ns4"
+ipv4 = "10.77.0.63"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "ns4"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["ns4.lab.test"]
+raw = { tcp = [53], udp = [53] }
+
+# --- lab-only behaviour (§5.10; executable only after LAB-5): canned injection / auth ---
+[[target]]
+id = "inject"
+ipv4 = "10.77.0.130"
+kind = "VULNERABLE"
+provenance = "FIXTURE"
+service = "inject"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["inject.lab.test"]
+  [[target.origin]]
+  url = "http://inject.lab.test:80"
+  paths = ["/"]
+
+[[target]]
+id = "auth"
+ipv4 = "10.77.0.131"
+kind = "EDGE"
+provenance = "FIXTURE"
+service = "auth"
+image_ref = "lilith-lab/fixture:lab4"
+reset = "RECREATE"
+state_probe = "fixture-app-state"
+hostnames = ["login.lab.test", "login429.lab.test", "login403.lab.test", "login500.lab.test"]
+  [[target.origin]]
+  url = "http://login.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://login429.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://login403.lab.test:80"
+  paths = ["/"]
+  [[target.origin]]
+  url = "http://login500.lab.test:80"
+  paths = ["/"]
+
+[[honeypot]]
+id = "honeypot"
+ipv4 = "10.77.1.66"

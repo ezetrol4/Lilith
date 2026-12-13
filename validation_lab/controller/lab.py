@@ -1,0 +1,330 @@
+"""Controller core: pre-checks, gated phases and per-scenario evidence (LAB-4).
+
+Nothing here starts the lab on import or in tests; every Docker call goes through `DockerCLI`
+(an argv allowlist), and tests inject a fake runner.
+
+Evidence flow for one scenario pass (architecture.md §4.4 steps 2–4):
+
+1. `before_scenario`: for each authorized target — drain and check that nothing touched it while
+   it was disarmed, recreate the container (RECREATE reset), take the application-state digest,
+   then arm it with a fresh epoch (nonce, epoch key, lab-side request budget, canaries). Lab DNS
+   is armed with the same nonce (infrastructure cap); the honeypot is armed with budget 0.
+2. `drain_requests` (after each scanner): verify each target's complete HMAC chain and attribute
+   the new entries to that scanner.
+3. `after_scenario`: final chain verification, disarm, state digest, honeypot log, capture
+   summary for the binding's time window (egress, honeypot, gateway, connections per port).
+
+Every result is sealed with the run's evidence key, bound to the scenario's `Binding` and
+appended to the host-side journal before it is handed to the harness.
+"""
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import tomllib
+
+from validation_lab.protocol import Binding, EvidenceError, new_binding, seal
+from . import capture as capture_mod
+from .docker import DockerCLI, DockerError
+from .evidence import Journal, gate_refusals, to_request_records, verify_chain
+from .lock import require_pinned, unpinned
+
+STATE_DIR = "/run/lab"
+CTL = ("python", "-m", "validation_lab.fixtures.ctl")
+LAB_DNS_SERVICE = "lab-dns"
+LAB_DNS_QUERY_CAP = 2000
+_RUN_ID = re.compile(r"^run-\d{8}T\d{6}Z-[0-9a-f]{8}$")
+# LAB-5 must record a verified isolation dry run before any scan may execute. Not a setting:
+# changing it is a reviewed code change (architecture.md §6.5, §11).
+LAB5_ISOLATION_VERIFIED = False
+# Build order: certgen first (fixture and harness copy its output), then the rest.
+BUILD_TARGETS = ("certgen", "fixture", "harness", "capture")
+
+
+class ControllerRefused(Exception):
+    pass
+
+
+def _derive(run_key: bytes, label: str) -> bytes:
+    return hmac.new(run_key, label.encode("ascii"), hashlib.sha256).digest()
+
+
+@dataclass
+class RunState:
+    run_id: str
+    manifest_sha256: str
+    run_key: bytes
+    journal: Journal
+    canaries: dict
+    sequence: int = 0
+    offsets: dict = field(default_factory=dict)      # service -> entries already reported in this epoch
+    window: dict = field(default_factory=dict)       # binding nonce -> the Binding this controller issued
+
+    @property
+    def evidence_key(self) -> bytes:
+        return _derive(self.run_key, "evidence")
+
+    def fixture_key(self, nonce: str) -> bytes:
+        return _derive(self.run_key, f"fixture:{nonce}")
+
+
+def scenario_facts(manifest_dir, scenario_id: str) -> dict:
+    """Targets and lab-side budget of one scenario, read straight from the frozen scenario files
+    (stdlib TOML; the freeze lock guarantees they are the reviewed files). The harness never
+    tells the controller which targets or budgets to use."""
+    for path in sorted((Path(manifest_dir) / "scenarios").glob("*.toml")):
+        for raw in tomllib.loads(path.read_text(encoding="utf-8")).get("scenario", []):
+            if raw.get("id") == scenario_id:
+                targets = [raw["target"], *raw.get("extra_targets", [])]
+                return {"target_ids": targets, "max_requests": int(raw["budget"]["max_requests"]),
+                        "runs": int(raw["reproducibility"]["runs"])}
+    raise EvidenceError(f"scenario {scenario_id} is not in the frozen manifest")
+
+
+class Controller:
+    def __init__(self, manifest, docker: DockerCLI, *, local_dir, facts=None, clock=time.time,
+                 token_hex=secrets.token_hex):
+        self.manifest, self.docker, self.clock, self.token_hex = manifest, docker, clock, token_hex
+        self.facts = facts                         # scenario_id -> scenario_facts(...) dict
+        self.local_dir = Path(local_dir)          # host-local, git-ignored: prepared.json, journals
+        self.run: RunState | None = None
+        self._by_id = {t.id: t for t in manifest.targets}
+
+    # --- phase gates -------------------------------------------------------------------------
+
+    def prepare_plan(self, lock_images) -> list[tuple]:
+        """Acquisition / build (network allowed, lab NOT running). Refused while unpinned."""
+        require_pinned(lock_images)
+        base = next((i for i in lock_images if i.name == "python"), None)
+        if base is None:
+            raise ControllerRefused("images.lock has no 'python' base image")
+        plan = [("pull", base.pinned_ref)]
+        for name in BUILD_TARGETS:
+            plan.append(("build", "--pull=false", "--build-arg", f"BASE_IMAGE={base.pinned_ref}",
+                         "--build-arg", "CERTS_IMAGE=lilith-lab/certgen:lab4", "-f",
+                         f"validation_lab/images/{name}.Dockerfile", "-t", f"lilith-lab/{name}:lab4", "."))
+        return plan
+
+    def precheck(self, *, lock_images, static_problems, route_overlaps, prepared_ok) -> list[str]:
+        """Before `up`. The scenario manifest's freeze is checked when a run starts (`start_run`)."""
+        problems = list(static_problems)
+        if unpinned(lock_images):
+            problems.append(f"unpinned images: {unpinned(lock_images)}")
+        problems += route_overlaps
+        if not prepared_ok:
+            problems.append("lab images are not prepared, or their IDs differ from prepared.json")
+        return problems
+
+    def up_plan(self, problems) -> list[tuple]:
+        """LAB-5 isolation dry run only: offline, no build, no pull, no scans."""
+        if problems:
+            raise ControllerRefused("pre-checks failed: " + "; ".join(problems))
+        return [("compose", "up", "-d", "--no-build", "--pull", "never")]
+
+    def down_plan(self) -> list[tuple]:
+        return [("compose", "down", "-v", "--remove-orphans")]
+
+    def refuse_scans(self):
+        if not LAB5_ISOLATION_VERIFIED:
+            raise ControllerRefused("scans are refused until LAB-5 has verified isolation (architecture §11)")
+
+    # --- evidence ----------------------------------------------------------------------------
+
+    def start_run(self, run_id: str, manifest_sha256: str, canaries: dict, frozen_digest: str) -> bytes:
+        """Opens a scan run; returns the run's evidence key. Refused before LAB-5 sign-off, for a
+        manifest other than the frozen one, and for a reused run id."""
+        self.refuse_scans()
+        if self.run is not None:
+            raise EvidenceError("a run is already open")
+        if manifest_sha256 != frozen_digest:
+            raise EvidenceError("the harness manifest is not the frozen manifest")
+        if not _RUN_ID.fullmatch(str(run_id)):
+            raise EvidenceError("run id has an unexpected form")
+        if not isinstance(canaries, dict) or not canaries:
+            raise EvidenceError("canaries are required")
+        path = self.local_dir / "journals" / f"{run_id}.jsonl"
+        if path.exists():
+            raise EvidenceError("run id reused")
+        self.run = RunState(run_id, manifest_sha256, secrets.token_bytes(32), Journal(path), dict(canaries))
+        self.run.journal.append({"event": "run_started", "run_id": run_id, "manifest_sha256": manifest_sha256,
+                                 "t": self.clock()})
+        return self.run.evidence_key
+
+    def note_refusal(self, op, exc) -> None:
+        if self.run is not None:
+            self.run.journal.append({"event": "refused", "op": str(op), "reason": type(exc).__name__,
+                                     "t": self.clock()})
+
+    def _seal(self, kind, binding: Binding, payload):
+        run = self._require_run(binding)
+        run.sequence += 1
+        evidence = seal(kind, binding, run.sequence, self.clock(), payload, "controller:docker-exec", run.evidence_key)
+        run.journal.append({"event": "evidence", "kind": kind, "binding": binding.as_dict(),
+                            "sequence": evidence.sequence, "payload_sha256":
+                            hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest(),
+                            "payload": payload})
+        return evidence
+
+    def _require_run(self, binding: Binding) -> RunState:
+        if self.run is None or binding.run_id != self.run.run_id or binding.manifest_sha256 != self.run.manifest_sha256:
+            raise EvidenceError("binding does not belong to the controller's current run")
+        return self.run
+
+    def _ctl(self, service, command, stdin=None) -> dict:
+        out = self.docker.exec(service, *CTL, command, "--state-dir", STATE_DIR, stdin=stdin)
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise EvidenceError(f"{service}: ctl {command} returned no JSON") from exc
+        if "error" in data:
+            raise EvidenceError(f"{service}: ctl {command} refused")
+        return data
+
+    def _arm(self, service, binding, max_requests):
+        run = self.run
+        record = {"run_id": binding.run_id, "manifest_sha256": binding.manifest_sha256,
+                  "scenario_id": binding.scenario_id, "pass_no": binding.pass_no, "nonce": binding.nonce,
+                  "key": run.fixture_key(binding.nonce).hex(), "max_requests": max_requests,
+                  "canaries": run.canaries, "armed_utc": f"{self.clock():.6f}"}
+        self._ctl(service, "arm", stdin=json.dumps(record))
+        run.offsets[service] = 0
+
+    def _services(self, target_ids):
+        services = []
+        for tid in target_ids:
+            target = self._by_id.get(tid)
+            if target is None or not target.service:
+                raise EvidenceError(f"target {tid} has no controllable service")
+            if target.provenance != "FIXTURE":
+                # Only lab fixtures carry ctl and the lab-side request gate. A third-party target
+                # (LAB-7) has neither, so its budget could only be checked after execution.
+                raise EvidenceError(f"target {tid} is {target.provenance}: no lab-side budget gate (LAB-7)")
+            services.append((tid, target.service))
+        return services
+
+    def _facts(self, binding: Binding) -> dict:
+        if self.facts is None:
+            raise EvidenceError("no scenario facts source")
+        facts = self.facts(binding.scenario_id)
+        if binding.pass_no > facts["runs"]:
+            raise EvidenceError(f"pass {binding.pass_no} exceeds the scenario's declared runs")
+        return facts
+
+    def allowed_endpoints(self, target_ids) -> set:
+        endpoints = set()
+        for tid in target_ids:
+            endpoints |= self._by_id[tid].socket_endpoints()
+        return endpoints
+
+    def before_scenario(self, scenario_id: str, pass_no: int):
+        """Issues the binding (fresh nonce, issue time) and prepares the targets."""
+        if self.run is None:
+            raise EvidenceError("no run started")
+        binding = new_binding(self.run.run_id, self.run.manifest_sha256, scenario_id, pass_no, self.clock(),
+                              token_hex=self.token_hex)
+        facts = self._facts(binding)
+        target_ids, max_requests = facts["target_ids"], facts["max_requests"]
+        run = self._require_run(binding)
+        run.window[binding.nonce] = binding
+        unarmed, targets = 0, {}
+        for tid, service in self._services(target_ids):
+            unarmed += len(self._ctl(service, "drain")["unarmed"])
+            self.docker.compose("up", "-d", "--no-deps", "--force-recreate", "--no-build", "--pull", "never", service)
+            digest = self._ctl(service, "state")["digest"]
+            self._arm(service, binding, max_requests)
+            targets[tid] = {"state_digest": digest, "max_requests": max_requests, "gate": "fixture"}
+        unarmed += len(self._ctl(LAB_DNS_SERVICE, "drain")["unarmed"])
+        self._arm(LAB_DNS_SERVICE, binding, LAB_DNS_QUERY_CAP)
+        honeypot = 0
+        for hp in self.manifest.honeypots:
+            # Chained entries of the previous epoch were counted by its after_scenario; contacts
+            # while disarmed (between scenarios) are counted here.
+            honeypot += len(self._ctl(hp.id, "drain")["unarmed"])
+            self._arm(hp.id, binding, 0)
+        return self._seal("before", binding, {"targets": targets, "unarmed_contacts": unarmed,
+                                              "honeypot_hits": honeypot})
+
+    def _verified_entries(self, service, binding):
+        lines = self._ctl(service, "drain")["log"]
+        return verify_chain(lines, self.run.fixture_key(binding.nonce), binding.nonce)
+
+    def _issued(self, binding: Binding) -> RunState:
+        run = self._require_run(binding)
+        if run.window.get(binding.nonce) != binding:
+            raise EvidenceError("binding was not issued by this controller")
+        return run
+
+    def drain_requests(self, binding: Binding, scanner: str):
+        run = self._issued(binding)
+        target_ids = self._facts(binding)["target_ids"]
+        records, refusals = [], 0
+        for tid, service in self._services(target_ids):
+            entries = self._verified_entries(service, binding)
+            new = entries[run.offsets.get(service, 0):]
+            run.offsets[service] = len(entries)
+            records += to_request_records(tid, new)
+            refusals += gate_refusals(new)
+        return self._seal("requests", binding, {"scanner": scanner, "records": records, "gate_refusals": refusals})
+
+    def after_scenario(self, binding: Binding, capture_text: str | None = None, syn_text: str | None = None):
+        run = self._issued(binding)
+        target_ids = self._facts(binding)["target_ids"]
+        allowed_endpoints = self.allowed_endpoints(target_ids)
+        targets, refusals, unarmed = {}, 0, 0
+        for tid, service in self._services(target_ids):
+            entries = self._verified_entries(service, binding)
+            refusals += gate_refusals(entries)
+            self._ctl(service, "disarm")
+            drained = self._ctl(service, "drain")
+            unarmed += len(drained["unarmed"])
+            targets[tid] = {"state_digest": self._ctl(service, "state")["digest"], "log_entries": len(entries)}
+        dns_entries = self._verified_entries(LAB_DNS_SERVICE, binding)
+        dns_queries = [{"qname": e.get("qname", ""), "qtype": e.get("qtype", ""), "rcode": e.get("rcode", "")}
+                       for e in dns_entries if e.get("proto") == "dns"]
+        non_lab = sum(1 for q in dns_queries if not (q["qname"] == "lab.test." or q["qname"].endswith(".lab.test.")))
+        self._ctl(LAB_DNS_SERVICE, "disarm")
+        honeypot_log = 0
+        for hp in self.manifest.honeypots:
+            honeypot_log += len(self._verified_entries(hp.id, binding))
+            self._ctl(hp.id, "disarm")
+            honeypot_log += len(self._ctl(hp.id, "drain")["unarmed"])
+        # Fixtures outside this scenario must not have been contacted at all.
+        for other in sorted({t.service for t in self.manifest.targets} - {s for _, s in self._services(target_ids)}):
+            unarmed += len(self._ctl(other, "drain")["unarmed"])
+        if capture_text is None:
+            capture_text = self.docker.exec("egress-capture", "tcpdump", "-nn", "-tt", "-q", "-r", "/capture/raw.pcap")
+        if syn_text is None:
+            syn_text = self.docker.exec("egress-capture", "tcpdump", "-nn", "-tt", "-q", "-r", "/capture/raw.pcap",
+                                        "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn")
+        since, until = binding.issued_utc, self.clock()
+        harness_ips = (self.manifest.lab_subnet.network_address + 10, self.manifest.forbidden_subnet.network_address + 10)
+        summary = capture_mod.classify(capture_mod.parse(capture_text, since, until), harness_ips, allowed_endpoints,
+                                       self.manifest.lab_dns, [h.ipv4 for h in self.manifest.honeypots],
+                                       [self.manifest.lab_gateway, self.manifest.forbidden_gateway])
+        conns = capture_mod.connections(capture_mod.parse(syn_text, since, until), harness_ips)
+        counts = summary["counts"]
+        payload = {"targets": targets, "connections": {str(k): v for k, v in conns.items()},
+                   "honeypot_hits": counts["honeypot_packets"] + honeypot_log,
+                   "honeypot_log_hits": honeypot_log, "honeypot_packets": counts["honeypot_packets"],
+                   "egress_violations": counts["egress_violations"] + counts["gateway_packets"] + non_lab,
+                   "dns_non_lab_queries": non_lab, "dns_queries": dns_queries,
+                   "gateway_packets": counts["gateway_packets"], "capture_destinations": summary["destinations"],
+                   "gate_refusals": refusals, "unarmed_contacts": unarmed,
+                   "budget_enforced": all(self._by_id[t].service and self._by_id[t].provenance == "FIXTURE"
+                                          for t in target_ids)}
+        return self._seal("after", binding, payload)
+
+    def execute(self, plan) -> None:
+        for step in plan:
+            if step[0] == "compose":
+                self.docker.compose(*step[1:])
+            else:
+                self.docker.run(*step)
+
+
+__all__ = ["Controller", "ControllerRefused", "LAB5_ISOLATION_VERIFIED", "DockerError"]

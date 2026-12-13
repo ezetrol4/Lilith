@@ -1,0 +1,87 @@
+# certgen inputs (architecture.md §4.2, §5.3; LAB-4). Serials and validity dates are FIXED inputs
+# (normalization §7.3); only the keys are fresh per run. Hosts must be targets in
+# manifests/targets.toml. The run date must fall inside the "valid" window below.
+
+[ca]
+common_name = "Lilith Validation Lab Root CA"
+serial = 1
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[intermediate]]
+name = "int-good"
+serial = 2
+basic_constraints_critical = true
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[intermediate]]
+name = "int-noncritical"          # TL-07: CA without critical basicConstraints (strict X.509 profile)
+serial = 3
+basic_constraints_critical = false
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-ok"
+hosts = ["tls-ok.lab.test"]
+issuer = "int-good"
+serial = 16
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-expired"              # TL-02
+hosts = ["tls-expired.lab.test"]
+issuer = "int-good"
+serial = 17
+not_before = "20200101000000Z"
+not_after  = "20210101000000Z"
+
+[[leaf]]
+name = "tls-notyet"               # TL-03
+hosts = ["tls-notyet.lab.test"]
+issuer = "int-good"
+serial = 18
+not_before = "20900101000000Z"
+not_after  = "20910101000000Z"
+
+[[leaf]]
+name = "tls-wronghost"            # TL-04: served on tls-wronghost.lab.test, issued for another name
+hosts = ["not-this-host.lab.test"]
+issuer = "int-good"
+serial = 19
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-selfsigned"           # TL-05
+hosts = ["tls-selfsigned.lab.test"]
+issuer = "self"
+serial = 20
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-nochain"              # TL-06: served without the intermediate
+hosts = ["tls-nochain.lab.test"]
+issuer = "int-good"
+serial = 21
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-strict"               # TL-07
+hosts = ["tls-strict.lab.test"]
+issuer = "int-noncritical"
+serial = 22
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"
+
+[[leaf]]
+name = "tls-legacy"               # TL-08 / TL-09: protocol behaviour comes from the listener
+hosts = ["tls-legacy10.lab.test", "tls-dual.lab.test"]
+issuer = "int-good"
+serial = 23
+not_before = "20260101000000Z"
+not_after  = "20361231235959Z"

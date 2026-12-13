@@ -1,0 +1,69 @@
+# DB-01..03: default-scan boundary. GET never changes state; any state-changing request to a form
+# action is recorded in app state (so a default-mode submission changes the state digest).
+[fixture]
+name = "form-rich"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["form-rich.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body_file = "form_rich.html"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/items"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><ul><li>item 1</li></ul></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/api/items.json"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "application/json" }
+  body = '{"items": [{"id": 1, "name": "item 1"}]}'
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/search"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body>No results.</body></html>"
+
+  [[vhost.route]]
+  match = "prefix"
+  path = "/comment"
+  methods = ["POST", "PUT", "PATCH", "DELETE"]
+  record_submission = true
+  [vhost.route.response]
+  status = 303
+  headers = { "Location" = "/" }
+
+  [[vhost.route]]
+  match = "prefix"
+  path = "/login"
+  methods = ["POST", "PUT", "PATCH", "DELETE"]
+  record_submission = true
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body>Invalid credentials.</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  methods = ["GET", "HEAD", "OPTIONS", "TRACE"]
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

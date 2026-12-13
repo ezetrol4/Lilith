@@ -1,0 +1,15 @@
+# Allowlist build context (BuildKit per-Dockerfile ignore file). Secrets, databases, venvs,
+# git metadata and local evidence never enter an image.
+*
+!requirements.txt
+!.python-version
+!ZafiyetTaramasi/
+!validation_lab/
+ZafiyetTaramasi/**/*.sqlite3
+ZafiyetTaramasi/**/*.db
+ZafiyetTaramasi/**/.env*
+**/__pycache__/
+**/*.pyc
+validation_lab/evidence/
+validation_lab/certs/
+validation_lab/.local/

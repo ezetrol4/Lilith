@@ -95,15 +95,21 @@ def scan_tree(root, canaries) -> list[CanaryHit]:
     return hits
 
 
-def summarize(hits, canaries, artifacts_scanned: int) -> dict:
-    failing = [h for h in hits if not h.known_gap]
-    observations = [h for h in hits if h.known_gap]
+def summarize(hits, canaries, artifacts_scanned: int, raw_hits=()) -> dict:
+    """`hits`: canaries found in artifacts that would be ARCHIVED. Every one of them is an
+    occurrence — a known redaction gap never authorizes archiving a leaked canary (LAB-4); the
+    bundle is quarantined. `raw_hits`: canaries found in Lilith's in-memory outputs (never
+    archived): known-gap shapes there are KNOWN_LIMITATION observations (id and place only),
+    any other shape is an occurrence (Lilith failed to redact it)."""
+    raw_failing = [h for h in raw_hits if not h.known_gap]
+    raw_gaps = [h for h in raw_hits if h.known_gap]
     return {
         "canaries": len(canaries),
         "artifacts_scanned": artifacts_scanned,
-        "occurrences": len(failing),
+        "occurrences": len(hits) + len(raw_failing),
+        "archive_hits": len(hits),
         "occurrence_locations": [{"canary": h.canary_id, "artifact": h.artifact, "offset": h.offset}
-                                 for h in failing],
-        "known_gap_observations": [{"canary": h.canary_id, "artifact": h.artifact, "offset": h.offset,
-                                    "classification": "KNOWN_LIMITATION"} for h in observations],
+                                 for h in list(hits) + raw_failing],
+        "known_gap_observations": [{"canary": h.canary_id, "artifact": h.artifact,
+                                    "classification": "KNOWN_LIMITATION"} for h in raw_gaps],
     }

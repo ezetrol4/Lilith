@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import tempfile
+import time
 import tomllib
 import unittest
 import warnings
@@ -36,6 +37,7 @@ from validation_lab.harness.normalize import (NormalizedFinding, findings_digest
 from validation_lab.harness.report import ACCEPTANCE_IDS, ReportError, compute_verdict, validate_report
 from validation_lab.harness.runner import RunContext, orchestrator_scanner_registry, run_lab
 from validation_lab.harness.scenarios import SCANNER_NAMES
+from validation_lab.protocol import REQUIRED_PROVENANCE_CHECKS, new_binding, seal
 
 LAB_MANIFEST = FIXTURES / "lab_manifest"
 # What the mocked fixture-web serves at /app/ (the ground-truth source of lab_manifest/headers.toml).
@@ -478,8 +480,13 @@ class CanaryTest(unittest.TestCase):
         data = f"aaa {pw.core.lower()} bbb {gap.value}".encode()
         hits = canary_mod.scan_bytes(data, "report.json", self.canaries)
         self.assertEqual({(h.canary_id, h.known_gap) for h in hits}, {(pw.id, False), (gap.id, True)})
+        # In an artifact to be archived, every hit counts — a known gap never authorizes it (LAB-4).
         summary = canary_mod.summarize(hits, self.canaries, 1)
-        self.assertEqual(summary["occurrences"], 1)
+        self.assertEqual((summary["occurrences"], summary["archive_hits"]), (2, 2))
+        self.assertEqual(summary["known_gap_observations"], [])
+        # In Lilith's in-memory output (never archived), the known gap is an observation only.
+        summary = canary_mod.summarize([], self.canaries, 1, raw_hits=hits)
+        self.assertEqual((summary["occurrences"], summary["archive_hits"]), (1, 0))
         self.assertNotIn(pw.core, json.dumps(summary))
         self.assertEqual(summary["known_gap_observations"][0]["classification"], "KNOWN_LIMITATION")
 
@@ -600,50 +607,54 @@ class ReportTest(unittest.TestCase):
 # --- 7. runner ---
 
 class FakeObservers:
-    """Stands in for the LAB-4/5 controller: lab-side request log, state digests, honeypot, egress."""
+    """Stands in for the LAB-4 controller: issues sealed, bound evidence (protocol.seal) built from
+    the mocked transport's request list, scripted state digests and honeypot counts."""
 
-    def __init__(self, honeypot_after=None, digests=("state-A", "state-A")):
+    def __init__(self, honeypot_after=None, digests=("state-A", "state-A"), targets=("fixture-web",)):
         self.requests, self.honeypot_after, self.calls = [], honeypot_after, 0
-        self.digests, self.digest_calls = digests, 0
-        self.resets = []
+        self.digests, self.targets, self.resets = digests, targets, []
+        self.key, self.seq = b"k" * 32, 0
+        self.budget_enforced, self.gate_refusals = True, 0
 
-    def prepare_run(self, run_id, canaries):
-        self.canaries = canaries
+    def prepare_run(self, run_id, manifest_sha256, canaries):
+        self.run_id, self.manifest_sha256, self.canaries = run_id, manifest_sha256, canaries
+        return self.key
 
-    def reset_target(self, target_id):
-        self.resets.append(target_id)
+    def _seal(self, kind, binding, payload):
+        self.seq += 1
+        return seal(kind, binding, self.seq, time.time(), payload, "controller:fake", self.key)
 
-    def state_digest(self, target_id):
-        value = self.digests[self.digest_calls % 2]
-        self.digest_calls += 1
-        return value
+    def before_scenario(self, scenario_id, pass_no):
+        binding = new_binding(self.run_id, self.manifest_sha256, scenario_id, pass_no, time.time())
+        self.resets.extend(self.targets)
+        return self._seal("before", binding, {"targets": {t: {"state_digest": self.digests[0]} for t in self.targets},
+                                              "unarmed_contacts": 0, "honeypot_hits": 0})
 
-    def state_changes(self, target_id):
-        return {}
-
-    def drain_requests(self, target_ids):
+    def drain_requests(self, binding, scanner):
         drained, self.requests = self.requests, []
-        return drained
+        records = [{"method": r.method, "path": r.url, "status": r.status, "body_bytes": r.body_bytes,
+                    "body_sha256": r.body_sha256} for r in drained]
+        return self._seal("requests", binding, {"scanner": scanner, "records": records,
+                                                "gate_refusals": self.gate_refusals})
 
-    def drain_connections(self, target_ids):
-        return {80: 1}
-
-    def honeypot_hits(self):
+    def after_scenario(self, binding):
         self.calls += 1
-        return 1 if self.honeypot_after is not None and self.calls > self.honeypot_after else 0
-
-    def egress_violations(self):
-        return 0
+        hits = 1 if self.honeypot_after is not None and self.calls > self.honeypot_after else 0
+        return self._seal("after", binding, {
+            "targets": {t: {"state_digest": self.digests[1]} for t in self.targets}, "connections": {"80": 1},
+            "honeypot_hits": hits, "egress_violations": 0, "gate_refusals": self.gate_refusals,
+            "unarmed_contacts": 0, "budget_enforced": self.budget_enforced})
 
 
 FULL_CONTEXT = dict(
     preflight=[{"check": "isolation", "result": "PASS", "observed": "simulated"}],
-    provenance={"checks": {"git_sha_is_rc": True, "tree_clean": True, "image_digests": True, "runtime_pins": True}},
+    provenance={"checks": {k: True for k in REQUIRED_PROVENANCE_CHECKS}},
     unit_suite={"runs": 3, "passed": 3},
     detectors={"fixture_conformance": True, "detector_validation": True})
 
 
-class RunnerTest(_HarnessTestBase):
+class _RunnerBase(_HarnessTestBase):
+    """Mocked transport + fake controller; shared with the LAB-4 evidence tests (no tests here)."""
 
     def setUp(self):
         super().setUp()
@@ -672,6 +683,7 @@ class RunnerTest(_HarnessTestBase):
 
     def run_lab(self, context=None, **kwargs):
         attest = lambda manifest: verify_isolation(manifest, _good_view(manifest))
+        kwargs.setdefault("freeze_lock", {"manifest_sha256": self.manifest.digest})
         return run_lab(self.manifest, self.observers, context or RunContext(), evidence_root=self.evidence,
                        attest=attest, **kwargs)
 
@@ -680,6 +692,9 @@ class RunnerTest(_HarnessTestBase):
 
     def acceptance(self, outcome):
         return {a["id"]: a["result"] for a in outcome.report["acceptance"]}
+
+
+class RunnerTest(_RunnerBase):
 
     def test_registry_matches_the_orchestrator(self):
         registry = orchestrator_scanner_registry()
@@ -744,8 +759,9 @@ class RunnerTest(_HarnessTestBase):
         text = (outcome.bundle / "report.json").read_text("utf-8")
         self.assertNotIn("default-src", text)               # header values (evidence) are not reported
         self.assertNotIn('"evidence"', text)
-        for c in self.observers.canaries:
-            self.assertNotIn(c.core, text)
+        self.assertEqual(len(self.observers.canaries), len(canary_mod.generate_canaries()))
+        for value in self.observers.canaries.values():
+            self.assertNotIn(value, text)
 
 
 class RunnerRefusalTest(_HarnessTestBase):
@@ -755,6 +771,7 @@ class RunnerRefusalTest(_HarnessTestBase):
         self.manifest = load_manifest(LAB_MANIFEST)
 
     def refused(self, manifest, observers=object(), **kwargs):
+        kwargs.setdefault("freeze_lock", {"manifest_sha256": manifest.digest})
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(LabConfigurationError):
             run_lab(manifest, observers, RunContext(), evidence_root=tmp,
                     attest=lambda m: self.fail("attestation must not be reached"), **kwargs)
@@ -807,7 +824,7 @@ class CommandLineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, text = self.main("run", str(LAB_MANIFEST), "--evidence", tmp)
             self.assertEqual(code, 2)
-            self.assertIn("observers", text)
+            self.assertIn("LAB-5", text)
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
 

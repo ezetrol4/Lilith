@@ -242,7 +242,7 @@ def parse_manifest(data, scenario_documents=None) -> LabManifest:
 
 
 def _target(raw, where, lab_subnet, reserved) -> Target:
-    _require_table(raw, where, _TARGET_KEYS, required={"id", "ipv4", "hostnames", "origin", "kind", "provenance"})
+    _require_table(raw, where, _TARGET_KEYS, required={"id", "ipv4", "hostnames", "kind", "provenance"})
     target_id = _identifier(raw["id"], f"{where}.id")
     ipv4 = _host_in(raw["ipv4"], lab_subnet, f"{where}.ipv4")
     if ipv4 in reserved:
@@ -255,9 +255,13 @@ def _target(raw, where, lab_subnet, reserved) -> Target:
     if len(set(hostnames)) != len(hostnames):
         raise LabConfigurationError(f"{where}.hostnames contains duplicates")
 
-    origins_raw = raw["origin"]
-    if not isinstance(origins_raw, list) or not origins_raw:
-        raise LabConfigurationError(f"{where} needs at least one [[target.origin]]")
+    # LAB-4: a non-HTTP service (e.g. an AXFR name server) may declare raw ports only. It can then be
+    # an extra target of a scenario, never its main target (a scenario needs an authorized origin).
+    origins_raw = raw.get("origin", [])
+    raw_declared = bool(raw.get("raw", {}).get("tcp") or raw.get("raw", {}).get("udp")) \
+        if isinstance(raw.get("raw", {}), dict) else False
+    if not isinstance(origins_raw, list) or (not origins_raw and not raw_declared):
+        raise LabConfigurationError(f"{where} needs at least one [[target.origin]] or a raw port")
     origins = tuple(_origin(o, f"{where}.origin[{i}]", hostnames, ipv4) for i, o in enumerate(origins_raw))
     keys = [(o.scheme, o.host, o.port) for o in origins]
     if len(set(keys)) != len(keys):

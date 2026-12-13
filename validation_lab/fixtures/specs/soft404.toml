@@ -1,0 +1,66 @@
+# SF-01..04: soft-404 behaviour. Canary placeholders are filled from the armed run canaries.
+[fixture]
+name = "soft404"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["spa.lab.test"]                     # SF-01: 200 shell for every path (incl. /package.json)
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<!DOCTYPE html><html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/static/app.js\"></script></body></html>"
+
+[[vhost]]
+hosts = ["env.lab.test"]                     # SF-02/03: real .env and package.json, catch-all shell
+  [[vhost.route]]
+  match = "exact"
+  path = "/.env"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/plain" }
+  body = "APP_ENV=lab\nDB_HOST=db.lab.test\nDB_PASSWORD={{canary:password_kv}}\nAWS_ACCESS_KEY_ID={{canary:aws_key}}\nsifre={{canary:turkish_key}}\n"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/package.json"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "application/json" }
+  body = '{"name": "lab-fixture", "version": "1.0.0", "dependencies": {"left-pad": "1.3.0"}}'
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<!DOCTYPE html><html><head><title>Env app</title></head><body><div id=\"root\"></div></body></html>"
+
+[[vhost]]
+hosts = ["authwall.lab.test"]                # SF-04: 401 for every path
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 401
+  headers = { "Content-Type" = "text/html", "WWW-Authenticate" = "Basic realm=\"lab\"" }
+  body = "<html><body>Authentication required.</body></html>"
+
+[[vhost]]
+hosts = ["loginredirect.lab.test"]           # SF-04: redirect-to-login for every path
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/login\" method=\"post\"><input name=\"user\"><input type=\"password\" name=\"pw\"></form></body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "/login" }

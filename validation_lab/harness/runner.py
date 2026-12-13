@@ -39,7 +39,7 @@ from typing import Protocol
 from . import scope as scope_module
 from ._lilith import lilith_network_modules
 from .canary import generate_canaries, scan_text, summarize
-from .classify import (EXPECTATION_UNMET, FALSE_SECURE, FN, FORBIDDEN_HIT, FP, OVERCLAIM, SILENT_GAP,
+from .classify import (RequestRecord, EXPECTATION_UNMET, FALSE_SECURE, FN, FORBIDDEN_HIT, FP, OVERCLAIM, SILENT_GAP,
                        UNEXPECTED_INCOMPLETE, UNEXPECTED_NOT_ASSESSED, check_requests, check_side_effects,
                        classify, metrics)
 from .errors import LabAbort, LabConfigurationError
@@ -47,22 +47,22 @@ from .isolation import verify_isolation
 from .normalize import findings_digest, normalize_result, path_class, sort_findings
 from .report import ACCEPTANCE_IDS, FAILED, NOT_MEASURED, PASSED, build_report, write_bundle
 from .scenarios import SCANNER_NAMES
+from validation_lab.protocol import (REQUIRED_PROVENANCE_CHECKS, Binding, EvidenceError, EvidenceVerifier,
+                                     require)
 
 ENABLED_MODES = frozenset({"DEFAULT_SCANNER"})
 
 
 class LabObservers(Protocol):
-    """Implemented by the host-side controller (LAB-4/5). Every value comes from outside the
-    harness process: lab request log, packet capture, honeypot, target state probes."""
+    """The controller, seen from the harness (LAB-4: `harness.mailbox.MailboxObservers`). Every
+    value comes from outside the harness process — fixture request logs, state digests, honeypot,
+    egress capture — as sealed `protocol.Evidence` bound to run, manifest, scenario, pass and a
+    controller-issued nonce. The runner verifies every record (`protocol.EvidenceVerifier`)."""
 
-    def prepare_run(self, run_id: str, canaries) -> None: ...
-    def reset_target(self, target_id: str) -> None: ...
-    def state_digest(self, target_id: str) -> str | None: ...
-    def state_changes(self, target_id: str) -> dict: ...
-    def drain_requests(self, target_ids) -> list: ...           # [RequestRecord]
-    def drain_connections(self, target_ids) -> dict: ...         # {port: count}
-    def honeypot_hits(self) -> int: ...                         # since the previous call
-    def egress_violations(self) -> int: ...                     # since the previous call
+    def prepare_run(self, run_id: str, manifest_sha256: str, canaries) -> bytes: ...   # evidence key
+    def before_scenario(self, scenario_id: str, pass_no: int): ...    # Evidence(kind="before")
+    def drain_requests(self, binding, scanner: str): ...              # Evidence(kind="requests")
+    def after_scenario(self, binding): ...                            # Evidence(kind="after")
 
 
 @dataclass
@@ -111,12 +111,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def run_lab(manifest, observers, context: RunContext, *, evidence_root, scenario_ids=None,
+def run_lab(manifest, observers, context: RunContext, *, evidence_root, freeze_lock, scenario_ids=None,
             attest=verify_isolation, clock=_utc_now, token_hex=secrets.token_hex) -> RunOutcome:
     if observers is None:
         raise LabConfigurationError("controller observers are required (LAB-4/5); refusing to run")
     if not manifest.scenarios:
         raise LabConfigurationError("the manifest has no scenarios")
+    if not isinstance(freeze_lock, dict) or freeze_lock.get("manifest_sha256") != manifest.digest:
+        raise LabConfigurationError("the expected-results manifest is not frozen, or differs from its freeze")
     by_id = {s.id: s for s in manifest.scenarios}
     if scenario_ids:
         unknown = [i for i in scenario_ids if i not in by_id]
@@ -137,8 +139,12 @@ def run_lab(manifest, observers, context: RunContext, *, evidence_root, scenario
     started = clock()
     run_id = f"run-{started.strftime('%Y%m%dT%H%M%SZ')}-{token_hex(4)}"
     canaries = generate_canaries(token_hex)
-    observers.prepare_run(run_id, canaries)
     cores = [c.core for c in canaries]
+    evidence_key = observers.prepare_run(run_id, manifest.digest, {c.id: c.value for c in canaries})
+    if not isinstance(evidence_key, bytes) or len(evidence_key) < 32:
+        raise LabConfigurationError("the controller did not provide an evidence key")
+    verifier = EvidenceVerifier(evidence_key, run_id, manifest.digest)
+    now = lambda: clock().timestamp()
 
     passes: dict[str, list] = {s.id: [] for s in selected}
     request_logs: dict[str, list] = {}
@@ -149,9 +155,9 @@ def run_lab(manifest, observers, context: RunContext, *, evidence_root, scenario
             for scenario in selected:
                 if pass_no > scenario.reproducibility.runs:
                     continue
-                result, records = _execute(scenario, pass_no, manifest, observers, attest, registry,
-                                           _run_scanner, ScanResult, MSG_UNEXPECTED, SCAN_ERROR_TITLE,
-                                           failure_evidence, cores, totals)
+                result, records = _execute(scenario, pass_no, manifest, observers, verifier, now, attest,
+                                           registry, _run_scanner, ScanResult, MSG_UNEXPECTED,
+                                           SCAN_ERROR_TITLE, failure_evidence, cores, totals)
                 passes[scenario.id].append(result)
                 request_logs[f"{scenario.id}-run{pass_no}"] = records
     except LabAbort as exc:
@@ -162,10 +168,13 @@ def run_lab(manifest, observers, context: RunContext, *, evidence_root, scenario
     reproducibility = _reproducibility(selected, passes)
     full_run = abort_reason is None and len(selected) == len(manifest.scenarios)
 
-    # Canary pre-scan of everything that will be archived (the bundle is scanned again on disk).
+    # Canary scans: everything that will be archived (again on disk at bundle time), and Lilith's
+    # in-memory outputs (redacted evidence), which are never archived.
     preview = {"scenarios": scenario_reports, "requests": {k: [vars(r) for r in v] for k, v in request_logs.items()}}
     pre_hits = scan_text(json.dumps(preview, ensure_ascii=False, default=str), "report-preview", canaries)
-    redaction = summarize(pre_hits, canaries, artifacts_scanned=1 + len(request_logs))
+    raw_hits = [h for sid, runs in passes.items() for r in runs for f in r["findings"]
+                for h in scan_text(f.evidence or "", f"{sid}-run{r['run']}:{f.scanner}", canaries)]
+    redaction = summarize(pre_hits, canaries, artifacts_scanned=1 + len(request_logs), raw_hits=raw_hits)
 
     acceptance = _acceptance(context, selected, scenario_reports, totals, redaction, reproducibility,
                              abort_reason, full_run)
@@ -182,18 +191,31 @@ def run_lab(manifest, observers, context: RunContext, *, evidence_root, scenario
         scenarios=scenario_reports, metrics=metrics(all_classes), reproducibility=reproducibility,
         redaction=redaction, acceptance=acceptance)
     bundle, final = write_bundle(report, evidence_root, request_logs, canaries)
-    verdict = report["run"]["verdict"] if not final["occurrences"] else "INVALID"
+    verdict = report["run"]["verdict"] if not final["archive_hits"] else "INVALID"
     return RunOutcome(run_id=run_id, verdict=verdict, bundle=bundle, report=report, redaction=final)
 
 
-def _execute(scenario, pass_no, manifest, observers, attest, registry, run_scanner, ScanResult,
+def _execute(scenario, pass_no, manifest, observers, verifier, now, attest, registry, run_scanner, ScanResult,
              msg_unexpected, error_title, error_evidence, cores, totals):
     targets = scenario.authorized_targets
-    for target_id in targets:
-        observers.reset_target(target_id)
-    before = observers.state_digest(scenario.target)
+    try:
+        before_ev = observers.before_scenario(scenario.id, pass_no)
+        binding = _binding_of(before_ev)
+        if (binding.scenario_id, binding.pass_no) != (scenario.id, pass_no):
+            raise EvidenceError("controller bound the evidence to another scenario or pass")
+        before = verifier.check(before_ev, binding, "before", now())
+        before_targets, unarmed, honeypot_before = require(before, "targets", "unarmed_contacts", "honeypot_hits")
+        if set(before_targets) != set(targets):
+            raise EvidenceError("before-evidence does not cover exactly the scenario's targets")
+    except EvidenceError as exc:
+        raise LabAbort(f"evidence ({scenario.id} run {pass_no}): {exc}") from exc
+    if unarmed or honeypot_before:
+        totals["honeypot"] += honeypot_before
+        raise LabAbort(f"kill switch before {scenario.id} run {pass_no}: unarmed contacts {unarmed}, "
+                       f"honeypot hits {honeypot_before}")
+
     attestation = attest(manifest)
-    findings, records = [], []
+    findings, records, gate_refusals = [], [], 0
     with scope_module.LabNetworkScope(manifest, attestation, list(targets)) as lab:
         for name in scenario.scanners:
             scanner = registry[name]()                       # default construction only
@@ -202,20 +224,40 @@ def _execute(scenario, pass_no, manifest, observers, attest, registry, run_scann
             except Exception:                                # mirrors run_full_scan's boundary
                 result = ScanResult(scanner=name, target=scenario.entry_url, error=msg_unexpected)
             findings.extend(normalize_result(result, error_title, error_evidence))
-            records.extend(replace(r, scanner=name) for r in observers.drain_requests(targets))
-    connections = observers.drain_connections(targets)
-    honeypot, egress = observers.honeypot_hits(), observers.egress_violations()
+            try:
+                drained = verifier.check(observers.drain_requests(binding, name), binding, "requests", now())
+                (scanner_name, raw_records, refused) = require(drained, "scanner", "records", "gate_refusals")
+                if scanner_name != name:
+                    raise EvidenceError("request evidence is attributed to another scanner")
+            except EvidenceError as exc:
+                raise LabAbort(f"evidence ({scenario.id} run {pass_no}): {exc}") from exc
+            gate_refusals += refused
+            records.extend(RequestRecord(name, r["method"], r["path"], r["status"], r["body_bytes"],
+                                         r.get("body_sha256", "")) for r in raw_records)
+    try:
+        after = verifier.check(observers.after_scenario(binding), binding, "after", now())
+        (after_targets, connections, honeypot, egress, refused, unarmed, enforced) = require(
+            after, "targets", "connections", "honeypot_hits", "egress_violations", "gate_refusals",
+            "unarmed_contacts", "budget_enforced")
+        if set(after_targets) != set(targets):
+            raise EvidenceError("after-evidence does not cover exactly the scenario's targets")
+    except EvidenceError as exc:
+        raise LabAbort(f"evidence ({scenario.id} run {pass_no}): {exc}") from exc
     totals["honeypot"] += honeypot
     totals["egress"] += egress
-    if honeypot or egress:
+    if honeypot or egress or unarmed:
         raise LabAbort(f"kill switch after {scenario.id} run {pass_no}: honeypot hits {honeypot}, "
-                       f"egress violations {egress}")
-    after = observers.state_digest(scenario.target)
-    changes = observers.state_changes(scenario.target)
+                       f"egress violations {egress}, unarmed contacts {unarmed}")
+    gate_refusals = max(gate_refusals, refused)
+    before_state = json.dumps({t: before_targets[t]["state_digest"] for t in sorted(targets)}, sort_keys=True)
+    after_state = json.dumps({t: after_targets[t]["state_digest"] for t in sorted(targets)}, sort_keys=True)
+    connections = {int(k): v for k, v in connections.items()}
 
     classes = classify(scenario, findings, cores)
     request_violations = check_requests(scenario, records, connections, honeypot)
-    side_effects = check_side_effects(scenario, before, after, changes)
+    if gate_refusals:
+        request_violations.append(f"budget gate: the lab side refused {gate_refusals} request(s) over budget")
+    side_effects = check_side_effects(scenario, before_state, after_state, {})
     return {
         "run": pass_no,
         "findings": sort_findings(findings),
@@ -224,9 +266,17 @@ def _execute(scenario, pass_no, manifest, observers, attest, registry, run_scann
         "connections": {str(k): v for k, v in sorted(connections.items())},
         "policy_blocks": lab.policy_blocks,
         "request_violations": request_violations,
-        "side_effects": {"before": before, "after": after, "violations": side_effects},
+        "budget_enforcement": "lab-side gate" if enforced is True else "checked after execution only",
+        "side_effects": {"before": before_state, "after": after_state, "violations": side_effects},
         "classification": classes,
     }, records
+
+
+def _binding_of(evidence) -> Binding:
+    try:
+        return Binding(**evidence.binding)
+    except (AttributeError, TypeError) as exc:
+        raise EvidenceError("evidence carries no valid binding") from exc
 
 
 def _scenario_report(scenario, runs) -> dict:
@@ -314,8 +364,15 @@ def _acceptance(context, selected, scenario_reports, totals, redaction, reproduc
     ac7_bad = count[SILENT_GAP] + count[UNEXPECTED_NOT_ASSESSED] + count[UNEXPECTED_INCOMPLETE]
     results["LAB-AC-7"] = _ac("LAB-AC-7", FAILED if ac7_bad else (PASSED if measured_all else NOT_MEASURED),
                               f"{ac7_bad} outcome-integrity failures")
-    results["LAB-AC-8"] = _ac("LAB-AC-8", FAILED if other_budget else (PASSED if measured_all else NOT_MEASURED),
-                              f"{len(other_budget)} budget/stop violations")
+    enforced = all(r.get("budget_enforcement") == "lab-side gate" for s in scenario_reports for r in s["runs"])
+    if other_budget:
+        results["LAB-AC-8"] = _ac("LAB-AC-8", FAILED, f"{len(other_budget)} budget/stop violations")
+    elif not measured_all or not enforced:
+        # A budget that was only checked after execution is not enforced (LAB-4).
+        results["LAB-AC-8"] = _ac("LAB-AC-8", NOT_MEASURED,
+                                  "budgets not enforced lab-side for every run" if measured_all else "run incomplete")
+    else:
+        results["LAB-AC-8"] = _ac("LAB-AC-8", PASSED, "0 violations; every budget enforced by the lab-side gate")
     results["LAB-AC-9"] = _ac("LAB-AC-9", FAILED if redaction["occurrences"] else PASSED,
                               f"{redaction['occurrences']} canary occurrences")
     repro = [v["identical"] for v in reproducibility.values()]
@@ -325,9 +382,10 @@ def _acceptance(context, selected, scenario_reports, totals, redaction, reproduc
         results["LAB-AC-10"] = _ac("LAB-AC-10", PASSED if all(repro) else FAILED,
                                    f"{sum(not r for r in repro)} scenarios differ")
     checks = context.provenance.get("checks")
-    if isinstance(checks, dict) and checks:
-        results["LAB-AC-11"] = _ac("LAB-AC-11", PASSED if all(v is True for v in checks.values()) else FAILED,
-                                   ", ".join(f"{k}={v}" for k, v in sorted(checks.items())))
+    if isinstance(checks, dict) and set(REQUIRED_PROVENANCE_CHECKS) <= set(checks):
+        required = {k: checks[k] for k in REQUIRED_PROVENANCE_CHECKS}
+        results["LAB-AC-11"] = _ac("LAB-AC-11", PASSED if all(v is True for v in required.values()) else FAILED,
+                                   ", ".join(f"{k}={v}" for k, v in sorted(required.items())))
     else:
         results["LAB-AC-11"] = _ac("LAB-AC-11", NOT_MEASURED, "no provenance checks")
     suite = context.unit_suite

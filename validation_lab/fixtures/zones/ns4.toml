@@ -1,0 +1,18 @@
+# DN-06 NS4: beyond the 3-NS limit (must not be attempted). DN-07 variants (empty / formerr / drop) are set per run by swapping this file in
+# LAB-6 manifests; the fixture code supports all of them.
+[server]
+name = "ns4"
+role = "ns"
+axfr = "allow"
+
+[[record]]
+name = "axfr.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60
+
+[[record]]
+name = "www.axfr.lab.test"
+type = "A"
+value = "10.77.0.121"
+ttl = 60

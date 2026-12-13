@@ -1,0 +1,24 @@
+# DN-01..08: HTTP side of the DNS scenarios; records live in zones/lab-dns.toml
+[fixture]
+name = "dns-host"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["spf-strict.lab.test", "spf-plus.lab.test", "spf-soft.lab.test", "spf-neutral.lab.test", "norecords.lab.test", "axfr.lab.test", "axfr-bad.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>dns-host</title></head><body>dns-host</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

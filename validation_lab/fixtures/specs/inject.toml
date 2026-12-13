@@ -1,0 +1,94 @@
+# §5.10 (LAB_INJECTION, executable only after LAB-5): canned, spec-derived responses. Input is
+# matched against literal substrings only; nothing is executed, queried or evaluated.
+[fixture]
+name = "inject"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["inject.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/sql\" method=\"get\"><input name=\"q\"></form><form action=\"/cmd\" method=\"get\"><input name=\"host\"></form><form action=\"/nosql\" method=\"get\"><input name=\"user\"></form><form action=\"/reflect\" method=\"get\"><input name=\"name\"></form><form action=\"/slow\" method=\"get\"><input name=\"x\"></form><form action=\"/login\" method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"><button>Sign in</button></form></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/sql"
+    [[vhost.route.case]]
+    query_contains = "%27"
+    [vhost.route.case.response]
+    status = 500
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ''' at line 1</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>1 result</body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/cmd"
+    [[vhost.route.case]]
+    query_contains = "passwd"
+    [vhost.route.case.response]
+    status = 200
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body><pre>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nbin:x:2:2:bin:/bin:/usr/sbin/nologin\n</pre></body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><pre>PING ok</pre></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/nosql"
+    [[vhost.route.case]]
+    query_contains = "%24ne"
+    [vhost.route.case.response]
+    status = 500
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>MongoServerError: unknown operator: $ne</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>user not found</body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/reflect"
+  [vhost.route.response]
+  status = 400
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><p>Invalid name: {{reflect}}</p></body></html>"
+  reflect_param = "name"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/slow"
+  [vhost.route.response]
+  status = 200
+  delay_s = 3
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>slow but safe</body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  methods = ["POST"]
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>Invalid credentials.</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"
