@@ -1,4 +1,5 @@
-# Upstream images, pinned by registry digest (architecture §4.2, threat T6). LAB-4 status: UNPINNED.
+# Upstream images, pinned by registry digest (architecture §4.2, threat T6). Status: pinned in
+# commit 95c86c9 from the registry (Phase A); `controller lab5` re-checks the local RepoDigests.
 #
 # A digest is recorded only from the registry by the operator on an acquisition host, never
 # guessed (validation_lab/README.md, "Image acquisition"). Every controller step that pulls,

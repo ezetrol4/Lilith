@@ -36,6 +36,7 @@ from validation_lab import protocol
 from validation_lab.certgen import CertgenError, asn1_time, build_plan, execute, load_spec as load_certs
 from validation_lab.controller import capture, compose, hostroutes, lab as lab_mod, lock as lock_mod
 from validation_lab.controller import mailbox as cmailbox, provenance, verify
+from validation_lab.controller import docker as docker_mod
 from validation_lab.controller.docker import DockerCLI, DockerError
 from validation_lab.controller.evidence import Journal, verify_chain
 from validation_lab.fixtures import common, conformance, ctl, dns_fixture, honeypot, http_fixture
@@ -454,14 +455,17 @@ class ProtocolTest(unittest.TestCase):
 
 class FakeDocker:
     """Maps `docker compose exec <service> python -m validation_lab.fixtures.ctl …` onto a temp dir
-    per service, `compose up --force-recreate <service>` onto wiping that dir, and tcpdump reads onto
-    scripted capture text. Nothing is executed. `ctl ready` answers ready with a new process
-    identity after every recreation, unless `ready_script[service]` scripts the answers (strings,
-    or exceptions to raise)."""
+    per service, `compose up --force-recreate <service>` onto wiping that dir, and the fixed offline
+    capture reader onto scripted capture text. Nothing is executed. Every argv is first validated by
+    the real allowlist (`docker.validate_argv`), so the fake cannot hide a refused command (the
+    LAB-4 `compose exec` lesson). `ctl ready` answers ready with a new process identity after every
+    recreation, unless `ready_script[service]` scripts the answers (strings, or exceptions to raise).
+    `capture_error` makes the capture reader fail like a non-zero tcpdump exit."""
 
     def __init__(self, root):
         self.root, self.calls, self.capture, self.syn = Path(root), [], "", ""
         self.generation, self.ready_script, self.exec_timeouts = {}, {}, []
+        self.capture_error, self.capture_argvs = None, []
 
     def dir(self, service):
         path = self.root / service
@@ -469,6 +473,7 @@ class FakeDocker:
         return path
 
     def compose(self, *args, stdin=None, check=True, timeout=None):
+        docker_mod.validate_argv(("compose", "-p", docker_mod.PROJECT, "-f", docker_mod.COMPOSE_FILE, *args))
         self.calls.append(args)
         if args[0] == "up":
             shutil.rmtree(self.root / args[-1], ignore_errors=True)
@@ -478,8 +483,6 @@ class FakeDocker:
             return ""
         if args[0] == "exec":
             service, command = args[2], args[3:]
-            if command[0] == "tcpdump":
-                return self.syn if "tcp-syn" in " ".join(command) else self.capture
             op = command[3]
             if op == "ready":
                 self.exec_timeouts.append(timeout)
@@ -501,7 +504,16 @@ class FakeDocker:
     def exec(self, service, *command, stdin=None, check=True, timeout=None):
         return self.compose("exec", "-T", service, *command, stdin=stdin, check=check, timeout=timeout)
 
+    def read_capture(self, operation, timeout=None):
+        argv = docker_mod.capture_read_argv(operation)
+        docker_mod.validate_argv(argv)
+        self.capture_argvs.append(argv)
+        if self.capture_error is not None:
+            raise self.capture_error
+        return self.syn if operation == "syn" else self.capture
+
     def run(self, *args, **kwargs):
+        docker_mod.validate_argv(args)
         self.calls.append(args)
         return ""
 
@@ -514,9 +526,10 @@ class ControllerTest(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.docker = FakeDocker(self.tmp / "svc")
         self.clock = itertools.count(T0, 1.0).__next__
+        self.sleeps = []
         self.ctrl = lab_mod.Controller(_manifest(), self.docker, local_dir=self.tmp / "local",
                                        facts=lambda sid: {"target_ids": ["form-rich"], "max_requests": 2, "runs": 2},
-                                       clock=lambda: float(self.clock()))
+                                       clock=lambda: float(self.clock()), sleep=self.sleeps.append)
         patcher = mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1023,12 +1036,18 @@ class ComposeTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(compose.static_check(bad, self.manifest))
 
-    def test_images_lock_is_unpinned_and_never_guessed(self):
+    def test_images_lock_is_pinned_by_registry_digest_and_never_guessed(self):
+        # Pinned in 95c86c9 from the registry (Phase A, architecture §4.6). The format is checked
+        # here; the value itself is provenance, re-verified on the VM (`base_digests_match`).
         images = lock_mod.load_lock(LAB / "compose" / "images.lock")
         self.assertEqual([i.name for i in images], ["python"])
-        self.assertEqual(lock_mod.unpinned(images), ["python"])
+        self.assertEqual(lock_mod.unpinned(images), [])
+        lock_mod.require_pinned(images)
+        self.assertRegex(images[0].digest, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(images[0].pinned_ref, f"python@{images[0].digest}")
+        unpinned = (lock_mod.LockedImage("python", "python:3.15.2-slim", lock_mod.UNPINNED, "base"),)
         with self.assertRaises(lock_mod.LockError):
-            lock_mod.require_pinned(images)
+            lock_mod.require_pinned(unpinned)
         for text in ('lock_version = 1\n[[image]]\nname="p"\nref="python:1"\ndigest="sha256:abc"\npurpose="x"\n',
                      'lock_version = 1\n[[image]]\nname="p"\nref="python@sha256:00"\ndigest="UNPINNED"\npurpose="x"\n'):
             path = Path(tempfile.mkdtemp()) / "images.lock"

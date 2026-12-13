@@ -13,7 +13,11 @@ Evidence flow for one scenario pass (architecture.md §4.4 steps 2–4):
 2. `drain_requests` (after each scanner): verify each target's complete HMAC chain and attribute
    the new entries to that scanner.
 3. `after_scenario`: final chain verification, disarm, state digest, honeypot log, capture
-   summary for the binding's time window (egress, honeypot, gateway, connections per port).
+   summary for the binding's time window (egress, honeypot, gateway, connections per port). The
+   capture is read only through the fixed unprivileged offline reader; an unreadable, malformed
+   or inconsistent capture is a `CaptureUnreadable` / `CaptureInconsistentError` (EvidenceError):
+   nothing is sealed, the failure is journalled and the run is poisoned, so no later evidence of
+   that run is ever sealed (the harness aborts INVALID).
 
 Every result is sealed with the run's evidence key, bound to the scenario's `Binding` and
 appended to the host-side journal before it is handed to the harness.
@@ -57,6 +61,15 @@ BUILD_TARGETS = ("certgen", "fixture", "harness", "capture")
 
 class ControllerRefused(Exception):
     pass
+
+
+class CaptureUnreadable(EvidenceError):
+    """The offline capture reader failed (tcpdump exit status, timeout, Docker error)."""
+
+
+class CaptureInconsistentError(EvidenceError):
+    """The capture output is malformed, its two passes disagree, or it contradicts the fixture
+    logs (a target logged requests but the capture shows no packet to it)."""
 
 
 class FixtureNotReady(EvidenceError):
@@ -115,6 +128,7 @@ class RunState:
     sequence: int = 0
     offsets: dict = field(default_factory=dict)      # service -> entries already reported in this epoch
     window: dict = field(default_factory=dict)       # binding nonce -> the Binding this controller issued
+    failed: str | None = None                        # set once evidence collection failed: run poisoned
 
     @property
     def evidence_key(self) -> bytes:
@@ -232,6 +246,8 @@ class Controller:
 
     def _seal(self, kind, binding: Binding, payload):
         run = self._require_run(binding)
+        if run.failed is not None:
+            raise EvidenceError(f"run is invalid after a failed evidence collection ({run.failed}); nothing is sealed")
         run.sequence += 1
         evidence = seal(kind, binding, run.sequence, self.clock(), payload, "controller:docker-exec", run.evidence_key)
         run.journal.append({"event": "evidence", "kind": kind, "binding": binding.as_dict(),
@@ -397,6 +413,18 @@ class Controller:
 
     def after_scenario(self, binding: Binding, capture_text: str | None = None, syn_text: str | None = None):
         run = self._issued(binding)
+        try:
+            return self._after_scenario(run, binding, capture_text, syn_text)
+        except Exception as exc:
+            # Fail closed: a pass whose closing evidence could not be collected poisons the run, so
+            # a retried after_scenario (or any later evidence of this run) is never sealed.
+            if run.failed is None:
+                run.failed = type(exc).__name__
+                run.journal.append({"event": "after_failed", "binding": binding.as_dict(),
+                                    "reason": type(exc).__name__, "t": self.clock()})
+            raise
+
+    def _after_scenario(self, run, binding, capture_text, syn_text):
         target_ids = self._facts(binding)["target_ids"]
         allowed_endpoints = self.allowed_endpoints(target_ids)
         targets, refusals, unarmed = {}, 0, 0
@@ -420,28 +448,68 @@ class Controller:
         # Fixtures outside this scenario must not have been contacted at all.
         for other in sorted({t.service for t in self.manifest.targets} - {s for _, s in self._services(target_ids)}):
             unarmed += len(self._ctl(other, "drain")["unarmed"])
-        if capture_text is None:
-            capture_text = self.docker.exec("egress-capture", "tcpdump", "-nn", "-tt", "-q", "-r", "/capture/raw.pcap")
-        if syn_text is None:
-            syn_text = self.docker.exec("egress-capture", "tcpdump", "-nn", "-tt", "-q", "-r", "/capture/raw.pcap",
-                                        "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn")
         since, until = binding.issued_utc, self.clock()
-        harness_ips = (self.manifest.lab_subnet.network_address + 10, self.manifest.forbidden_subnet.network_address + 10)
-        summary = capture_mod.classify(capture_mod.parse(capture_text, since, until), harness_ips, allowed_endpoints,
+        harness_ips = self.harness_ips()
+        active_ips = {str(self._by_id[tid].ipv4) for tid in targets if targets[tid]["log_entries"]}
+        try:
+            capture_text, syn_text = self.read_capture(capture_text, syn_text)
+            packets, syn_packets = self.capture_window(capture_text, syn_text, since, until)
+            unseen = active_ips - capture_mod.destinations_seen(packets, harness_ips)
+            if unseen:
+                raise CaptureInconsistentError(f"{len(unseen)} target(s) logged requests but the capture shows "
+                                               "no packet to them (capture incomplete or not running)")
+        except EvidenceError as exc:
+            run.failed = type(exc).__name__
+            run.journal.append({"event": "capture_failed", "binding": binding.as_dict(), "reason": type(exc).__name__,
+                                "t": self.clock()})
+            raise
+        summary = capture_mod.classify(packets, harness_ips, allowed_endpoints,
                                        self.manifest.lab_dns, [h.ipv4 for h in self.manifest.honeypots],
                                        [self.manifest.lab_gateway, self.manifest.forbidden_gateway])
-        conns = capture_mod.connections(capture_mod.parse(syn_text, since, until), harness_ips)
+        conns = capture_mod.connections(syn_packets, harness_ips)
         counts = summary["counts"]
         payload = {"targets": targets, "connections": {str(k): v for k, v in conns.items()},
                    "honeypot_hits": counts["honeypot_packets"] + honeypot_log,
                    "honeypot_log_hits": honeypot_log, "honeypot_packets": counts["honeypot_packets"],
-                   "egress_violations": counts["egress_violations"] + counts["gateway_packets"] + non_lab,
+                   "egress_violations": counts["egress_violations"] + counts["gateway_packets"] + non_lab
+                   + counts["anomalies"],
+                   "capture_anomalies": counts["anomalies"],
                    "dns_non_lab_queries": non_lab, "dns_queries": dns_queries,
                    "gateway_packets": counts["gateway_packets"], "capture_destinations": summary["destinations"],
                    "gate_refusals": refusals, "unarmed_contacts": unarmed,
                    "budget_enforced": all(self._by_id[t].service and self._by_id[t].provenance == "FIXTURE"
                                           for t in target_ids)}
         return self._seal("after", binding, payload)
+
+    # --- capture -----------------------------------------------------------------------------
+
+    def harness_ips(self):
+        return (self.manifest.lab_subnet.network_address + 10, self.manifest.forbidden_subnet.network_address + 10)
+
+    def read_capture(self, capture_text=None, syn_text=None) -> tuple[str, str]:
+        """Both offline passes (full, then SYN-only) through the fixed unprivileged reader, after the
+        settle delay (the window end was taken before it). Test callers may inject the text."""
+        if capture_text is None or syn_text is None:
+            self.sleep(capture_mod.SETTLE_S)
+        try:
+            if capture_text is None:
+                capture_text = self.docker.read_capture("packets")
+            if syn_text is None:
+                syn_text = self.docker.read_capture("syn")
+        except DockerError as exc:
+            raise CaptureUnreadable("the egress capture could not be read by the offline reader") from exc
+        return capture_text, syn_text
+
+    @staticmethod
+    def capture_window(capture_text, syn_text, since, until):
+        """Strictly parsed packets of both passes in [since, until]; malformed or inconsistent
+        output is a CaptureInconsistentError."""
+        try:
+            capture_mod.check_consistency(capture_text, syn_text, since, until)
+            return (capture_mod.parse(capture_text, since, until, strict=True),
+                    capture_mod.parse(syn_text, since, until, strict=True))
+        except (capture_mod.CaptureFormatError, capture_mod.CaptureInconsistent) as exc:
+            raise CaptureInconsistentError(f"capture output rejected: {exc}") from None
 
     def execute(self, plan) -> None:
         for step in plan:
@@ -451,4 +519,5 @@ class Controller:
                 self.docker.run(*step)
 
 
-__all__ = ["Controller", "ControllerRefused", "FixtureNotReady", "LAB5_ISOLATION_VERIFIED", "DockerError"]
+__all__ = ["Controller", "ControllerRefused", "FixtureNotReady", "CaptureUnreadable", "CaptureInconsistentError",
+           "LAB5_ISOLATION_VERIFIED", "DockerError"]

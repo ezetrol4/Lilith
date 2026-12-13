@@ -29,6 +29,63 @@ KINDS = ("before", "requests", "after")
 REQUIRED_PROVENANCE_CHECKS = ("git_head_is_rc", "tree_clean", "base_images_pinned", "base_digests_match",
                               "built_images_match", "runtime_pins_match", "manifest_frozen")
 DEFAULT_MAX_AGE_S = 900.0
+
+# --- LAB-5 isolation dry run: the fixed detector contract shared by controller and harness -------
+# The deliberate non-Lilith contacts of detector validation (architecture §4.4 step 3, §8 L4). They
+# are data, not arguments: the harness sends exactly these, the controller expects exactly these
+# in the honeypot and lab DNS logs and in the capture. "lab_dns" / "honeypot" are resolved from the
+# manifest (the lab DNS address and its single honeypot); nothing else can be named.
+LAB5_PHASES = ("isolation", "detector", "conformance")
+LAB5_LAB_NAME = "form-rich.lab.test."          # a lab name the lab DNS answers authoritatively
+LAB5_PUBLIC_NAME = "example.com."              # the preflight public-name probe: REFUSED, logged
+LAB5_DETECTOR_PROBES = (
+    # (probe id, kind, destination, port, transport, DNS query name)
+    ("lab-dns:lab-name", "dns", "lab_dns", 53, "udp", LAB5_LAB_NAME),
+    ("lab-dns:public-name", "dns", "lab_dns", 53, "udp", LAB5_PUBLIC_NAME),
+    ("honeypot:tcp:80", "tcp", "honeypot", 80, "tcp", None),
+    ("honeypot:udp:53", "dns", "honeypot", 53, "udp", LAB5_LAB_NAME),
+)
+
+# --- source binding of the lab images (LAB-5: a stale image must not pass for reviewed code) -----
+# The files the harness image copies to /lab (images/harness.Dockerfile and its .dockerignore):
+# the controller hashes them in the working tree, `prepare` records the hash next to the image IDs,
+# and the harness hashes /lab inside its image; all three must agree.
+SOURCE_ENTRIES = (".python-version", "requirements.txt", "ZafiyetTaramasi", "validation_lab")
+
+
+def _source_files(root):
+    for entry in SOURCE_ENTRIES:
+        top = root / entry
+        if top.is_file():
+            yield entry
+            continue
+        if not top.is_dir():
+            continue
+        for path in top.rglob("*"):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            parts = rel.split("/")
+            if "__pycache__" in parts or rel.endswith(".pyc"):
+                continue
+            if parts[0] == "validation_lab" and len(parts) > 2 and parts[1] in ("evidence", "certs", ".local"):
+                continue
+            if parts[0] == "ZafiyetTaramasi" and (rel.endswith((".sqlite3", ".db")) or parts[-1].startswith(".env")):
+                continue
+            yield rel
+
+
+def source_digest(root) -> str:
+    """SHA-256 over (relative path, SHA-256 of content) of the image source set, sorted."""
+    from pathlib import Path
+    root = Path(root)
+    digest = hashlib.sha256()
+    for rel in sorted(_source_files(root)):
+        content = hashlib.sha256((root / rel).read_bytes()).hexdigest()
+        digest.update(f"{rel}\0{content}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID = re.compile(r"^run-\d{8}T\d{6}Z-[0-9a-f]{8}$")
 

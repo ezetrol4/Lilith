@@ -3,11 +3,15 @@
     python -m validation_lab preflight <manifest> <target-id>...
     python -m validation_lab validate  <manifest-dir>
     python -m validation_lab run       <manifest-dir> [--scenario ID ...] --evidence <dir>
+    python -m validation_lab lab5-probe {isolation,detector,conformance}
 
 - `preflight` (LAB-2): manifest validation → isolation verification → enter and leave the lab
   network scope (seam check and self-test). Scans nothing.
 - `validate` (LAB-3): validates a manifest directory (`targets.toml` + `scenarios/*.toml`) and
   prints a summary. Opens no socket.
+- `lab5-probe` (LAB-5): one phase of the isolation dry run, run by the host-side controller
+  (`python -m validation_lab.controller lab5`) through `docker compose exec`. No scan; prints one
+  JSON object (`validation_lab.harness.lab5`).
 - `run`: refused (exit 2) before any scan until LAB-5 has verified isolation. The runner needs the
   LAB-4 controller's sealed evidence (mailbox observers) and a frozen manifest. Every failure exits
   non-zero (fail closed).
@@ -32,7 +36,13 @@ def main(argv=None) -> int:
     run.add_argument("manifest_dir")
     run.add_argument("--scenario", action="append", default=[])
     run.add_argument("--evidence", required=True)
+    probe = sub.add_parser("lab5-probe", help="LAB-5 isolation dry-run probe (no scan); run by the controller")
+    probe.add_argument("phase", choices=("isolation", "detector", "conformance"))
     args = parser.parse_args(argv)
+
+    if args.command == "lab5-probe":
+        from .harness import lab5
+        return lab5.main(args.phase, sys.stdin, sys.stdout)
 
     from .harness.errors import LabAbort, LabError
     from .harness.manifest import load_manifest

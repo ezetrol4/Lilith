@@ -3,11 +3,13 @@
 Requests are read and answered through the Docker API only. The harness chooses nothing that
 matters: targets, budgets and passes come from the frozen manifest (`scenario_facts`), bindings
 are issued by the controller, and a binding the controller did not issue for the current run is
-refused.
+refused. A failed request (evidence error, Docker or capture read failure) is journalled as a
+refusal and answered `ok: false`; it never yields sealed evidence.
 """
 import json
 
 from validation_lab.protocol import Binding, EvidenceError, to_json
+from .docker import DockerError
 
 HARNESS = "harness"
 MAILBOX = ("python", "-m", "validation_lab.harness.mailbox")
@@ -27,7 +29,9 @@ def dispatch(controller, request: dict, frozen_digest: str) -> dict:
             result = to_json(controller.after_scenario(Binding(**args["binding"])))
         else:
             raise EvidenceError(f"unknown mailbox op {op!r}")
-    except (EvidenceError, KeyError, TypeError, ValueError) as exc:
+    except (EvidenceError, DockerError, KeyError, TypeError, ValueError) as exc:
+        # Every failure, including a Docker / capture read failure, is journalled as a refusal and
+        # answered with ok=False: the harness aborts the run as INVALID. Nothing was sealed.
         controller.note_refusal(op, exc)
         return {"seq": request.get("seq"), "ok": False}
     return {"seq": request.get("seq"), "ok": True, "result": result}

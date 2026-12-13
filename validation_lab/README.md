@@ -42,15 +42,33 @@ then a snapshot, then Phase B (isolated execution) with the adapter removed whil
      `docker image inspect --format '{{json .RepoDigests}}' python:3.15.2-slim`.
    - Record that `sha256:…` value in `images.lock`, review it, and commit it. **Never guess a digest.**
    - Run `python -m validation_lab.controller prepare`. It pulls by digest, builds `certgen`,
-     `fixture`, `harness` and `capture` from that base, and records the image IDs in `.local/`.
+     `fixture`, `harness` and `capture` from that base, and records the image IDs and the source
+     digest of the tree they were built from in `.local/`. **Re-run it after every code update**:
+     `up` and `lab5` refuse images prepared from another tree.
      Debian packages (openssl, tcpdump) and `requirements.txt` are installed at build time;
      record their versions. Then shut down and snapshot the VM.
-3. **Isolation dry run (Phase B, LAB-5; no scans):** `controller up` runs only after every
-   pre-check passes: static checks, all digests pinned, prepared image IDs unchanged, no lab
-   subnet overlapping a host route, and **no IPv4 default route on the host**. After `up`, every
-   fixture must report ready (`ctl ready`, read through `docker exec`, no network probe) within a
-   bounded time; otherwise the lab is torn down and `up` is refused. `controller down` removes
-   containers, networks and volumes.
+3. **Isolation dry run (Phase B, LAB-5; no scans):**
+   `python -m validation_lab.controller lab5 --evidence <dir>` (architecture §4.7).
+   - Runs the `up` pre-checks, plus: no IPv6 default route, the base image carries the locked digest,
+     a clean checkout of a commit, and no lab container left over. The harness image must carry
+     exactly this tree's code.
+   - Starts the lab offline and inspects networks and containers through the Docker API.
+   - Has the harness verify its own isolation and run the seam tests, then checks that nothing was
+     contacted. **Only then is lab-only traffic sent.**
+   - Validates the three detectors (honeypot log, lab DNS log, capture) with fixed contacts, resets
+     them, runs the L3 fixture conformance inside `LabNetworkScope`, and checks the final capture.
+   - Always tears the lab down.
+   - No Lilith scanner runs, and `LAB5_ISOLATION_VERIFIED` is not changed.
+   - Writes a sanitized bundle `<dir>/<session>/`: `lab5-report.json`, `lab5-report.md`,
+     `journal.jsonl` and `SHA256SUMS`.
+   - Exit codes: 0 PASS, 3 INCOMPLETE, 2 FAIL (also on cleanup failure; then run `controller down`).
+   - Capture completeness comes from tcpdump's own counters (fixed `SIGUSR1` + container log):
+     any kernel drop is FAIL, unconfirmed completeness is INCOMPLETE.
+   - Copy the bundle off the VM before restoring the snapshot (a restore discards it).
+
+   `controller up` / `controller down` remain for manual inspection. The capture is only ever
+   read through the fixed unprivileged reader (`docker compose exec -T --user 65534:65534
+   egress-capture tcpdump -nn -tt -q -r /capture/raw.pcap`).
 4. **Scans (LAB-6 and later):** refused until LAB-5 sign-off. The scenario manifest must be
    frozen first (`controller freeze <dir>`, with a `CHANGES.md` entry).
 

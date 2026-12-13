@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened); committed as `c63d231`. **LAB-3 implemented and committed** (`bebb5c6`, §6.5): scenario / expected-results schema, classification, normalization, canaries, budgets, report and a runner that executes `DEFAULT_SCANNER` only and refuses to start without controller observers. **LAB-4 implemented and committed** (`a48b973`, §4.5): fixtures, lab DNS / NS, honeypot, certgen, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock` (**UNPINNED**). **Nothing has been built, pulled or started**: Docker is not installed on the development host, so `docker compose config` has never run. **LAB-5 prerequisites prepared offline, uncommitted** (§4.5, §4.6): bounded, fail-closed fixture readiness after every (re)creation, the execution-phase host gate (no default route), and the dedicated Ubuntu VM design with separate acquisition and isolated execution phases. No production code change, no new dependency, payload or active scenario. **Real network isolation is NOT verified**: all evidence so far comes from offline tests with mocked transport and a fake Docker CLI; isolation is first verified by the LAB-5 container checks |
-| **Branch** | `feature/validation-lab` (LAB-1 `6950245`, LAB-2 `c63d231`, LAB-3 `bebb5c6`, LAB-4 `a48b973`, on top of `4f5115a`). Baseline: 606 tests; after LAB-2: 612 Django tests + 52 harness tests; after LAB-3: 612 + 109; after LAB-4: 612 + 174; after the LAB-5 preparation: 612 + 195 |
+| **Status** | LAB-1 design approved conditionally (2026-12-13). **LAB-2 test-only integration boundary implemented** (§2.2), followed by a safety closure review (§2.3: one unintended TCP connection attempt during development, root cause fixed, test containment hardened); committed as `c63d231`. **LAB-3 implemented and committed** (`bebb5c6`, §6.5): scenario / expected-results schema, classification, normalization, canaries, budgets, report and a runner that executes `DEFAULT_SCANNER` only and refuses to start without controller observers. **LAB-4 implemented and committed** (`a48b973`, §4.5): fixtures, lab DNS / NS, honeypot, certgen, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock` (**UNPINNED**). **Nothing has been built, pulled or started**: Docker is not installed on the development host, so `docker compose config` has never run. **LAB-5 prerequisites prepared offline and committed** (`0b76702`, §4.5, §4.6): bounded, fail-closed fixture readiness after every (re)creation, the execution-phase host gate (no default route), and the dedicated Ubuntu VM design with separate acquisition and isolated execution phases; the base image digest was pinned in `95c86c9`. **LAB-5 runtime fixes and the dry-run command implemented offline, uncommitted (pending architectural review)** (§4.7): an unprivileged fixed offline PCAP reader, fail-closed capture evidence, and `controller lab5`. Nothing has been run on the VM from this tree. No production code change, no new dependency, payload or active scenario. **Real network isolation is NOT verified**: all evidence so far comes from offline tests with mocked transport and a fake Docker CLI; isolation is first verified by the LAB-5 container checks |
+| **Branch** | `feature/validation-lab` (LAB-1 `6950245`, LAB-2 `c63d231`, LAB-3 `bebb5c6`, LAB-4 `a48b973`, on top of `4f5115a`). Baseline: 606 tests; after LAB-2: 612 Django tests + 52 harness tests; after LAB-3: 612 + 109; after LAB-4: 612 + 174; after the LAB-5 preparation: 612 + 195; after the LAB-5 runtime fixes: 612 + 242 |
 | **Governs** | Release-readiness report §9.4 (prerequisites) and acceptance criterion 10 (mandatory Validation Lab) |
 | **Scope** | Validate Lilith **1.1.0's existing behaviour** against isolated, lab-owned targets. No new payloads, detections, scanner capabilities or scan breadth. Passing the lab does **not** extend OWASP coverage beyond the matrix in `docs/roadmap/v1.1-owasp-top10-2025.md` §2.1 |
 
@@ -368,6 +368,125 @@ The lab runs on a **dedicated Ubuntu Server LTS virtual machine** used for nothi
 
 **Open, operator-side (not verifiable from this repository):** the hypervisor product and its "no adapter" guarantee, the host firewall, and the snapshot integrity are operator controls; LAB-5 records them but cannot test them. Deliberately broken network-policy mutation tests stay forbidden until this environment has been verified (§2.3).
 
+### 4.7 LAB-5 runtime fixes and the isolation dry-run command (offline; uncommitted, pending review)
+
+**VM finding (reported by the operator; not reproduced on the development host).** On the Phase B VM (Ubuntu, 4 vCPU / 8 GB; harness preflight passed; no IPv4/IPv6 default route; no external interface; capture running with `cap_drop: ALL` + `NET_RAW`; PCAP `0644 root:root`) the offline reads `tcpdump -nn -tt -q -r /capture/raw.pcap` failed: tcpdump (built with privilege dropping) tries to switch to its `tcpdump` user when started as root, and without `CAP_SETUID`/`CAP_SETGID` that fails (`Couldn't change to 'tcpdump' uid=100 gid=101: Operation not permitted`). Reading as root with `-Z root`, and reading as `65534:65534`, both worked; the latter with effective capabilities `0000000000000000`.
+
+**Fix (option B).** Offline reading runs **unprivileged** and is separate from the live capture:
+
+| Aspect | Live capture (unchanged) | Offline reader (new, `docker.capture_read_argv`) |
+|---|---|---|
+| Command | compose `command:` `tcpdump -i any -p -nn -U -Z root -w /capture/raw.pcap` (root, `NET_RAW`) | `docker compose -p lilith-validation-lab -f <lab compose> exec -T --user 65534:65534 egress-capture tcpdump -nn -tt -q -r /capture/raw.pcap [SYN filter]` |
+| Operations | one, started by compose | exactly two: `packets` (full pass) and `syn` (fixed TCP SYN filter); no caller-supplied filter, flag, path, user or service |
+| Privileges | `NET_RAW` only after dropping ALL | none (non-root getuid ⇒ tcpdump never tries to switch user; effective capabilities 0); no `-Z root`, no root fallback, no file-mode or capability change |
+| Allowlist | — | `validate_argv` accepts these two complete argvs verbatim; any other `compose exec` into `egress-capture` is refused; generic `compose exec` allows only `-T`/`-i`, a valid lab service (and, with `DockerCLI(services=…)`, only the rendered services); `--user`/`-u`/`-e`/`-w`/`--privileged`/`--index` refused; top-level `docker exec` and `docker cp` removed from the allowlist; `--cap-add` in any form refused; compose `-p`/`-f` must be the lab's own |
+
+**Fail-closed capture evidence.**
+
+- A reader failure (non-zero tcpdump exit, Docker error, timeout ≤ 120 s) → `CaptureUnreadable`; unparsable output or inconsistent passes → `CaptureInconsistentError`; both are `EvidenceError`s.
+- The run is then **poisoned** (`RunState.failed`): `after_scenario` seals nothing (no `after` evidence is journalled), and every later `_seal` of the run raises.
+- The mailbox records the refusal and answers `ok: false`; it now also catches `DockerError`, which previously escaped `dispatch`. The harness turns the refusal into INVALID.
+- The capture is parsed **strictly**: every non-empty line must be a recognised packet summary (link-layer direction `In|Out|B|P|M`), otherwise the read fails.
+- The SYN pass must be a sub-multiset of the full pass inside the window.
+- Every target whose fixture logged requests in the scenario must appear as a packet destination (a dead or blind capture cannot report "0 egress").
+- Unattributable packets (unparsed, or a foreign source) count as egress (`capture_anomalies`).
+
+**Concurrent write/read and kernel drops (assessment, final review).** tcpdump keeps writing `/capture/raw.pcap` (`-U`: flushed per packet) while it is read.
+
+- **Scan runs** (`after_scenario`, disabled until sign-off) still use a blind 3 s settle (`capture.SETTLE_S`); upgrading them is a LAB-6 prerequisite.
+- **The LAB-5 dry run** no longer relies on the blind delay. tcpdump's own counters provide the completeness evidence:
+  - **Mechanism.** `SIGUSR1` makes the running tcpdump print `N packets captured, N packets received by filter, N packets dropped by kernel[, N dropped by interface]` to stderr. The controller sends it with the fixed `docker compose kill -s SIGUSR1 egress-capture` and reads it with the fixed `docker compose logs --no-color --no-log-prefix egress-capture`.
+  - **No new permission.** Only these two exact argvs are added to the allowlist. Nothing is exec'd in the capture, and no capability, mount or user changes.
+- **Procedure per read** (window end taken first): one counters line, then up to 3 × 3 s until a later line shows `captured ≥ the first line's received`. Only then the two offline passes run, and the full pass must contain `≥ captured` records.
+- **Outcomes:**
+  - any kernel or interface drop (cumulative since the capture started) → `capture_complete` FAIL;
+  - no counters line, or a flush that is never confirmed → NOT_MEASURED → INCOMPLETE;
+  - fewer records than written → `CaptureInconsistentError` (evidence integrity) → FAIL;
+  - a record truncated mid-write → reader exit ≠ 0 → FAIL;
+  - an unrecognised line → FAIL.
+- **What the capture still does not prove** (so it is reported as corroborating evidence, never as sole proof):
+  - it sees only the harness network namespace, not other containers or the host;
+  - a malicious packet that exploited the unprivileged reader's dissector could forge its output (bounded: nobody, no capabilities, no-new-privileges; the honeypot and lab DNS logs and the Docker configuration checks are independent);
+  - the counters are libpcap's (Linux `PACKET_STATISTICS`) and have not yet been observed on the VM from this tree.
+
+**Reader security (final review).**
+
+- **Fixed argv.** The reader argv is the complete fixed tuple; `validate_argv` accepts it only verbatim. No part of it comes from manifest, harness or mailbox data.
+- **No shell, no name lookups.** tcpdump gets the filter as one argv element; `-nn` means no name lookups (no DNS from the reader).
+- **No privilege gain.** It runs as 65534:65534 inside the capture container: effective capabilities 0 on the VM, bounding set NET_RAW only, no-new-privileges inherited by `exec`, and no setuid or file-capability binary path to regain NET_RAW. The pcap is root-owned 0644, so the reader can neither alter nor replace it.
+- **Network reach on compromise.** Plain UDP/TCP sockets in the harness network namespace are the most a compromised reader could open. That traffic is subject to the same internal networks and is seen by the live capture.
+
+**Source binding of the images (final review).** A stale image must not pass for the reviewed code. The image source set is `.python-version`, `requirements.txt`, `ZafiyetTaramasi/` and `validation_lab/`, minus the harness `.dockerignore` exclusions; `protocol.source_digest` hashes it.
+
+1. `prepare` records the source digest (`.local/prepared-source.json`) next to the image IDs.
+2. `up` and `lab5` refuse when the working tree's source digest differs from the recorded one, or when it is missing.
+3. `lab5` additionally refuses a dirty or commit-less working tree, and compares the digest the harness computes over `/lab` *inside its image* with the tree's (`harness_image_current`, before any traffic).
+4. The prepared image IDs must still match (existing check).
+
+**`python -m validation_lab.controller lab5 --evidence <dir>` (`controller/lab5.py`).** This is the LAB-5 isolation dry run on the Phase B VM.
+
+- **No Lilith scanner and no scan run.** `start_run` is never called, and `LAB5_ISOLATION_VERIFIED` stays `False` (the run cannot change it).
+- **No traffic outside the lab networks.** The harness half is `python -m validation_lab lab5-probe {isolation|detector|conformance}` (`harness/lab5.py`). It is executed in the harness container through `compose exec`; it re-verifies isolation in-process before sending anything and prints one sanitized JSON object.
+
+Steps, each bounded (per-step timeouts, a 3600 s overall deadline), in order:
+
+1. Host pre-checks of `up` (now including the prepared source digest) + no IPv6 default route + base image carries the locked digest + clean checkout of a commit + no leftover lab container. On failure nothing is started.
+2. `up` (offline) and readiness of every fixture.
+3. Docker API inspection.
+   - Networks: internal, IPv6 off, masquerade off, manifest subnet/gateway, exact members.
+   - Containers: running; not privileged; no port bindings; `CapDrop ALL`; `CapAdd` equal to the plan (capture: `NET_RAW` only); no-new-privileges; read-only root FS; no host PID/IPC/UTS/user namespace; no devices; no Docker socket; the only bind mount is the harness's read-only `resolv.conf`.
+   - Capture: the unchanged live command, running in the harness network namespace.
+4. Harness isolation probe (`verify_isolation`: routes, IPv6, resolver); the image's source digest equals the tree's; harness runtime versions equal to the pins.
+5. Seam guards: `Tarama.tests.ValidationLabSeparationTest` inside the harness (no network).
+6. Quiet check: no fixture, lab-DNS or honeypot contact since `up`; capture readable and showing no egress, gateway, honeypot packet or anomaly.
+
+   **Steps 1–6 send no validation traffic; any failure stops the run here.**
+
+7. Detector validation (L4). The honeypot (budget 0) and lab DNS are armed with a LAB-5 epoch (session-bound HMAC key and nonce). The harness sends exactly `protocol.LAB5_DETECTOR_PROBES`:
+   - `form-rich.lab.test` A and `example.com` A to the lab DNS;
+   - TCP :80 and DNS :53 to the honeypot.
+
+   This is outside `LabNetworkScope`, which always denies the honeypot, and the targets are fixed data. Three detectors must each register exactly these contacts: the HMAC-chained honeypot log, the lab DNS log (lab name NOERROR, public name REFUSED, RA off), and the capture (packets in the window). A detector that misses its contact fails LAB-AC-13 and stops the run before conformance.
+8. Detector reset without losing evidence. The detector entries are counted and journalled first; after `disarm` they must be unchanged, with no unarmed contact. A fresh epoch must start empty.
+9. Fixture conformance (L3) of `conformance.plan_checks` (125 checks) inside `LabNetworkScope` (self-test + transport guard; only manifest-declared endpoints and lab DNS), with every fixture armed (lab-side budget 32). Results are cross-checked with the fixture logs. Per service, the log count must equal the non-TLS checks sent, all served, with no unarmed contact. The honeypot stays silent.
+10. Final capture: strict and consistent.
+    - Zero egress, gateway (T3), IPv6 and anomalous packets.
+    - Honeypot packets only inside the detector window.
+    - Non-`lab.test` names at the lab DNS are only the declared `example.com` probes (detector + conformance).
+    - Every fixture that logged conformance traffic is visible in the capture.
+11. `compose down -v --remove-orphans`, then `compose ps -a -q` must be empty. This always runs once `up` was attempted.
+
+**Verdict.**
+
+| Verdict | Condition |
+|---|---|
+| `PASS` | All 32 checks (LAB-AC-1 ×15, -2 ×7, -3 ×1, -13 ×8, cleanup) were measured and passed |
+| `INCOMPLETE` | Any check `NOT_MEASURED` (e.g. a Docker timeout) |
+| `FAIL` | Any measured failure, a cleanup failure, an evidence-integrity failure (broken HMAC chain, unreadable or inconsistent capture) or a canary in the evidence |
+
+Exit codes are 0 / 3 / 2 respectively. A cleanup failure also exits 2 and asks for a manual `controller down`.
+
+**Evidence bundle.** `<dir>/<session>/`: `lab5-report.json`, `lab5-report.md`, `journal.jsonl` (hash-chained) and `SHA256SUMS`. It is written to the VM disk, so it must be copied off the VM (and its `SHA256SUMS` verified off the VM) **before** the snapshot is restored for the next run; a restore discards it.
+
+- Contents are counts, statuses, hashes of the reader output and provenance (git SHA, tree clean, compose / lock / requirements SHA-256, base digest match, Docker and Compose versions, host OS, harness runtime).
+- It never contains the pcap, packet lines, response bodies, fixture keys or canary values.
+- Written via `.partial` + rename and never overwritten. A canary anywhere in it writes only a `.QUARANTINED` marker.
+
+**T2 / T3 notes.**
+
+- **T2 (embedded DNS):** not actively probed. A public-name query to Docker's embedded resolver (`127.0.0.11`) would itself be an external request attempt. The evidence is indirect: the harness resolver is only the lab DNS (step 4), the capture shows no packet to `127.0.0.11` on the harness interfaces (anomaly/egress = 0), and the lab DNS refuses and logs the public name.
+- **T3 (gateway):** no deliberate packet to a gateway; the capture must show none.
+
+Both remain "empirical note" items for the LAB-5 review.
+
+**Not done here.** Nothing was executed on the VM from this tree. No empirical result is claimed beyond the operator's report above; the dry run's evidence is produced only by running it in Phase B. Sign-off (`LAB5_ISOLATION_VERIFIED = True`) is a separate reviewed code change after the evidence has been reviewed.
+
+**Known offline-only assumptions (fail closed on the VM if wrong).**
+
+- Docker `inspect` field names and values (`CapAdd` with or without the `CAP_` prefix is normalised; `NetworkMode` `container:<id|name>`).
+- The masquerade option is set to `"false"` on both networks by the rendered compose file.
+- The fixture logs one entry per non-TLS conformance check (redirect checks do not follow).
+
 ---
 
 ## 5. Target and scenario matrix
@@ -705,7 +824,7 @@ Status after LAB-4: the files marked **(LAB-2)**, **(LAB-3)** or **(LAB-4)** exi
 ```
 validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (source-scan boundary)
 ├── README.md                       # how to run; isolation warnings; authorized lab only
-├── __main__.py                     # (LAB-2/3) `preflight`, `validate`; `run` refuses until the LAB-4/5 controller exists
+├── __main__.py                     # (LAB-2/3) `preflight`, `validate`, (LAB-5) `lab5-probe`; `run` refuses until LAB-5 sign-off
 ├── harness/
 │   ├── errors.py                   # (LAB-2) refusal / abort types (LabEgressDenied, LabAbort are BaseException)
 │   ├── manifest.py                 # (LAB-2/3) network section + directory loading (targets.toml + scenarios/*.toml)
@@ -714,7 +833,8 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
 │   ├── process.py                  # (LAB-2) dedicated-process guard (§2.2 C2)
 │   ├── scope.py                    # (LAB-2) LabNetworkScope: the ONLY policy substitution, self-test, join, lockdown
 │   ├── _lilith.py                  # (LAB-2) imports the three Lilith network modules (nothing else)
-│   ├── preflight.py                # §4.4 step 3 orchestration (runtime versions, conformance); LAB-5
+│   ├── lab5.py                     # (LAB-5, §4.7) in-container probes: isolation / detector / conformance (no scanner)
+│   ├── preflight.py                # §4.4 step 3 orchestration for scan runs (LAB-6)
 │   ├── runner.py                   # (LAB-3) DEFAULT_SCANNER only; observers required; scanner-set drift check
 │   ├── persistence.py              # throwaway test DB, _run_in_background, API read via test Client
 │   ├── classify.py                 # (LAB-3) §6.4, metrics, budgets / default boundary / side effects
@@ -724,6 +844,7 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
 ├── protocol.py  freeze.py          # (LAB-4) evidence binding/sealing; manifest.lock
 ├── controller/                     # (LAB-4) host side, stdlib only, docker CLI; never imports Lilith
 │   ├── lab.py                      #   reset / arm / state digests / kill switch / evidence
+│   ├── lab5.py                     #   (LAB-5, §4.7) isolation dry run: inspect, detectors, conformance, cleanup, bundle
 │   ├── compose.py  docker.py       #   compose rendering + static checks; argv-allowlisted CLI
 │   ├── capture.py  hostroutes.py   #   egress/honeypot counts from tcpdump text; route overlap check
 │   └── evidence.py  provenance.py  verify.py  lock.py  mailbox.py
@@ -737,7 +858,7 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
 │   └── CHANGES.md                  # (LAB-4) every post-freeze manifest change with justification
 ├── compose/
 │   ├── docker-compose.lab.yml      # (LAB-4) generated from targets.toml
-│   ├── images.lock                 # (LAB-4) base image; digest UNPINNED until acquisition (LAB-5)
+│   ├── images.lock                 # (LAB-4) base image; digest pinned from the registry in 95c86c9
 │   └── resolv.conf                 # (LAB-4) nameserver 10.77.0.53
 └── tests/                          # (LAB-2) L2 offline safety tests (own tripwire; not Django tests)
     ├── _support.py                 #   fake DNS table, socket tripwires (TransportReached / NetworkAccessAttempted)
@@ -745,7 +866,8 @@ validation_lab/                     # outside Tarama/ and ZafiyetTaramasi/ (sour
     ├── fixtures/lab_manifest/      #   (LAB-3) targets.toml + scenarios/headers.toml (HD-01, mocked)
     ├── test_harness_safety.py      #   52 tests (LAB-2)
     ├── test_lab3.py                #   57 tests (LAB-3)
-    └── test_lab4.py                #   86 tests (LAB-4 + LAB-5 preparation); all: `python -m unittest discover -s validation_lab/tests -t .`
+    ├── test_lab4.py                #   86 tests (LAB-4 + LAB-5 preparation)
+    └── test_lab5.py                #   47 tests (LAB-5 runtime fixes + dry run, simulated Docker); all: `python -m unittest discover -s validation_lab/tests -t .`
 docs/validation-lab/architecture.md # this document
 ```
 
@@ -762,7 +884,7 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | **LAB-2** ✅ (`c63d231`) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
 | **LAB-3** ✅ (`bebb5c6`) | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline). §6.5 | §6.4 table fully covered (one test per row); schema rejects unsafe manifests; 57 new harness tests (109 total) ×3 PASS; 612 / 612 ×3; runner executes `DEFAULT_SCANNER` only, mocked transport and fake observers only; real isolation **not** verified (LAB-5) |
 | **LAB-4** ✅ (`a48b973`; §4.5) | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock`, L3 conformance plan | Met: static review and static compose check; fixtures never execute input; 174 / 174 harness ×3, 612 / 612 ×3. **Not met, carried to LAB-5:** real digests in `images.lock` (UNPINNED) and `docker compose config` (no Docker on the development host) |
-| **LAB-5** | Prerequisites: §4.5 open items and the §4.6 environment (readiness and the execution-phase gate are done offline). Isolation dry run with **no Lilith scans** on the dedicated Ubuntu VM in Phase B: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour | LAB-AC-1, -2, -3 and -13 pass with zero scans; an empirical note on T2/T3 |
+| **LAB-5** | Prerequisites: §4.5 open items and the §4.6 environment (readiness, the execution-phase gate (`0b76702`), digest pin (`95c86c9`) done). Runtime fixes + `controller lab5` dry-run command implemented offline, **uncommitted, pending review** (§4.7). Isolation dry run with **no Lilith scans** on the dedicated Ubuntu VM in Phase B: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour | `controller lab5` verdict PASS (LAB-AC-1, -2, -3 and -13 with zero scans) on two independent runs from the reviewed commit; an empirical note on T2/T3; reviewed evidence bundle; then a separate reviewed change sets `LAB5_ISOLATION_VERIFIED` |
 | **LAB-6** | LVT scenarios (§5.1–§5.9, §5.10 LVT part): first run, manifest freeze v1.0.0 | All LVT rows classified; the freeze follows §6.4 and T10 |
 | **LAB-7** | DVWA and Juice Shop: pin version and digest, write the ground truth from documentation **before** running, then run | Ground truth committed before the first run |
 | **LAB-8** | Release-candidate run ×2, evidence bundle, acceptance review | LAB-AC-1…13 PASS; readiness criterion 10 met |
@@ -803,4 +925,6 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | Debian packages (`openssl`, `tcpdump`) installed without pinned versions | A rebuild can pick up different package versions | Prepared image IDs recorded host-locally and re-checked before `up`; package versions to be recorded in provenance; pinning or a snapshot mirror is a later hardening step |
 | `requirements.txt` without hashes | A compromised index or mirror could substitute a package of the same version | Versions pinned with `==`; `pip check` / `pip-audit` before release; `--require-hashes` is a later hardening step |
 | Third-party targets have no lab-side budget gate | Request budgets for DVWA / Juice Shop cannot be enforced before execution | Controller refuses THIRD_PARTY targets today; when added (LAB-7) a post-hoc budget leaves LAB-AC-8 `NOT_MEASURED` (INVALID) unless a lab-side gate is added |
+| Offline capture reading while tcpdump writes (§4.7) | Scan runs (LAB-6) still use a blind 3 s settle | LAB-5: tcpdump's own counters (0 drops, flush confirmed, records ≥ written) are mandatory, otherwise INCOMPLETE/FAIL; capture is corroborating evidence only; scan runs need the same before LAB-6 |
+| `controller lab5` was written and tested offline against a simulated Docker (§4.7) | Docker inspect field shapes, tcpdump line format or fixture logging could differ on the VM | Every mismatch fails closed (FAIL/INCOMPLETE, never PASS); first VM runs are reviewed before any sign-off |
 | Docker / compose never executed (LAB-4) | The compose file and Dockerfiles are checked statically only | `docker compose config`, image build and the LAB-5 isolation dry run come first; no scan before LAB-5 sign-off |
