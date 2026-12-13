@@ -79,26 +79,69 @@ def host_ipv6_default_route(runner=subprocess.run) -> bool:
     return any(line.split()[:1] in (["default"], ["::/0"]) for line in result.stdout.splitlines())
 
 
+IPV6_CONF = Path("/proc/sys/net/ipv6/conf")
+IPV6_PREREQUISITE = "net.ipv6.conf.default.disable_ipv6=1"
+
+
+def host_ipv6_prerequisites(conf=None, system=platform.system) -> tuple[list[str], dict]:
+    """(problems, observed): read-only check of the host IPv6 prerequisite (architecture §4.6).
+    Docker creates the lab bridges and the host ends of the veths at `up`; they inherit
+    `net.ipv6.conf.default`, so with default.disable_ipv6=0 they get link-local addresses and
+    emit Router Solicitations and MLD reports onto the lab links. The operator applies the
+    setting (temporary, per boot); this never writes a host setting."""
+    conf = Path(conf or IPV6_CONF)
+    if system() != "Linux":
+        return ["host IPv6 prerequisite cannot be verified on a non-Linux host"], {"verifiable": False}
+    if not conf.is_dir():
+        return [], {"kernel_ipv6": False}                     # IPv6 not in the kernel at all
+    observed = {"kernel_ipv6": True}
+    for scope in ("default", "all"):
+        try:
+            observed[f"{scope}.disable_ipv6"] = (conf / scope / "disable_ipv6").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            observed[f"{scope}.disable_ipv6"] = None
+    value = observed["default.disable_ipv6"]
+    if value == "1":
+        return [], observed
+    state = "unreadable" if value is None else f"is {value}"
+    return [f"host IPv6 prerequisite missing: net.ipv6.conf.default.disable_ipv6 {state}. Docker's lab bridges "
+            "and veths would get IPv6 link-local addresses and send Router Solicitations / MLD onto the lab "
+            f"links. As the operator, apply it for this boot only: `sudo sysctl -w {IPV6_PREREQUISITE}` (not "
+            "persistent; restore the VM snapshot after the run). The controller never changes host settings."], \
+        observed
+
+
 PREPARED_SOURCE = "prepared-source.json"
+
+
+def prepared_source(local=None) -> dict:
+    path = (local or LOCAL) / PREPARED_SOURCE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def prepared_source_problems(local=None) -> list[str]:
     """The lab images must have been prepared from exactly the current working tree's image source
     set (`protocol.source_digest`); otherwise a stale image could pass for the reviewed code."""
-    path = (local or LOCAL) / PREPARED_SOURCE
-    try:
-        recorded = json.loads(path.read_text(encoding="utf-8")).get("source_sha256")
-    except (OSError, ValueError, AttributeError):
-        recorded = None
-    if recorded != protocol.source_digest(compose_mod.REPO_ROOT):
-        return ["lab images were not prepared from this source tree (stale or unrecorded build): "
-                "run `controller prepare` on this commit (acquisition phase)"]
+    recorded = prepared_source(local)
+    if not recorded.get("source_sha256"):
+        return ["provenance: no record of `controller prepare` on this host (prepared-source.json missing or "
+                "unreadable): run `controller prepare` on this commit (acquisition phase)"]
+    if recorded["source_sha256"] != protocol.source_digest(compose_mod.REPO_ROOT):
+        commit = str(recorded.get("git_sha") or "an unrecorded commit")[:40]
+        return [f"provenance mismatch: the lab images were prepared from another source tree ({commit}); the "
+                "checkout differs from it (stale images): run `controller prepare` on this commit "
+                "(acquisition phase)"]
     return []
 
 
 def up_problems(controller, docker, images) -> list[str]:
     """The `up` pre-checks (architecture §4.4 step 1, §4.6): static compose, pins, prepared image
-    IDs unchanged and built from this source tree, no route overlap, no IPv4 default route."""
+    IDs unchanged and built from this source tree, host IPv6 prerequisite, no route overlap, no
+    IPv4 default route."""
     manifest = controller.manifest
     prepared = json.loads((LOCAL / "prepared.json").read_text(encoding="utf-8")) \
         if (LOCAL / "prepared.json").is_file() else {}
@@ -106,7 +149,8 @@ def up_problems(controller, docker, images) -> list[str]:
                                 check=False).strip() for name in prepared}
     routes = host_routes()
     return controller.precheck(
-        lock_images=images, static_problems=static_problems() + prepared_source_problems(),
+        lock_images=images,
+        static_problems=static_problems() + prepared_source_problems() + host_ipv6_prerequisites()[0],
         route_overlaps=hostroutes.overlaps([manifest.lab_subnet, manifest.forbidden_subnet], routes or []),
         prepared_ok=bool(prepared) and current == prepared,
         host_default_route=routes is None or hostroutes.has_default_route(routes))
@@ -116,14 +160,15 @@ def run_lab5(controller, docker, images, evidence_dir) -> int:
     manifest = controller.manifest
     repo = compose_mod.REPO_ROOT
 
-    def git(*args):
-        try:
-            return provenance_mod.git(repo, *args)
-        except RuntimeError:
-            return None
+    git_state = provenance_mod.git_state(repo)
+    _, ipv6_observed = host_ipv6_prerequisites()
+    prepared = prepared_source()
     provenance = {
-        "git_sha": git("rev-parse", "HEAD"), "tree_clean": git("status", "--porcelain") == "",
+        "git_sha": git_state.head, "tree_clean": git_state.clean, "git": git_state.as_dict(),
         "source_sha256": protocol.source_digest(repo),
+        "prepared_source_sha256": str(prepared.get("source_sha256"))[:64] if prepared else None,
+        "prepared_git_sha": str(prepared.get("git_sha"))[:64] if prepared.get("git_sha") else None,
+        "host_ipv6": ipv6_observed,
         "compose_sha256": provenance_mod.sha256_file(compose_mod.COMPOSE_PATH),
         "images_lock_sha256": provenance_mod.sha256_file(LOCK),
         "requirements_sha256": provenance_mod.sha256_file(repo / "requirements.txt"),
@@ -136,9 +181,8 @@ def run_lab5(controller, docker, images, evidence_dir) -> int:
         problems = up_problems(controller, docker, images)
         if not provenance["base_digests_match"] or not all(provenance["base_digests_match"].values()):
             problems.append("a locally present base image does not carry the locked registry digest")
-        if not provenance["git_sha"] or not provenance["tree_clean"]:
-            problems.append("the working tree is not a clean checkout of a commit: the evidence could not be "
-                            "attributed to reviewed code")
+        if git_state.problem():
+            problems.append(git_state.problem())
         return problems
 
     run = lab5_mod.Lab5Run(controller, docker, doc=compose_mod.render(manifest), host_problems=host_problems,
@@ -216,11 +260,11 @@ def main(argv=None) -> int:
                    for name in ("certgen", "fixture", "harness", "capture")}
             LOCAL.mkdir(exist_ok=True)
             (LOCAL / "prepared.json").write_text(json.dumps(ids, indent=2, sort_keys=True), encoding="utf-8")
-            try:
-                git_sha = provenance_mod.git(compose_mod.REPO_ROOT, "rev-parse", "HEAD")
-            except RuntimeError:
-                git_sha = None
-            source = {"source_sha256": protocol.source_digest(compose_mod.REPO_ROOT), "git_sha": git_sha}
+            state = provenance_mod.git_state(compose_mod.REPO_ROOT)
+            if state.problem():
+                print(f"WARNING: {state.problem()}", file=sys.stderr)      # recorded; `lab5` refuses it later
+            source = {"source_sha256": protocol.source_digest(compose_mod.REPO_ROOT), "git_sha": state.head,
+                      "git_status": state.status}
             (LOCAL / PREPARED_SOURCE).write_text(json.dumps(source, indent=2, sort_keys=True), encoding="utf-8")
             return EXIT_OK
         if args.command == "up":

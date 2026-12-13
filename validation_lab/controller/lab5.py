@@ -12,17 +12,20 @@ Sequence. Every step is bounded (per-call timeouts plus one overall deadline). A
 step stops the run before any validation traffic; a failed detector step stops it before
 conformance. Cleanup (`compose down -v`) always runs once anything may have started.
 
- 1. host pre-checks (as `up`: static compose, pinned and prepared images, no route overlap, no IPv4
-    default route) + no IPv6 default route + no lab container left over      — nothing started
+ 1. host pre-checks (as `up`: static compose, pinned images prepared from this tree, host IPv6
+    prerequisite `net.ipv6.conf.default.disable_ipv6=1` (read only, never set), no route overlap,
+    no IPv4 default route) + clean git checkout + no IPv6 default route + no lab container left
+    over                                                                     — nothing started
  2. `up` (offline) and readiness of every fixture                             — no network probe
  3. runtime inspection (Docker API): networks internal, IPv6 off, manifest subnets/gateways, exact
-    members; containers: no published ports, not privileged, `cap_drop: ALL` (capture: NET_RAW
+    members; host side (procfs, read only): IPv6 disabled on every lab bridge and veth; containers: no published ports, not privileged, `cap_drop: ALL` (capture: NET_RAW
     only), no-new-privileges, read-only root FS, no host namespaces or sockets, the capture running
     the unchanged live command inside the harness network namespace
  4. harness isolation probe: in-container routes, interfaces, resolver; runtime versions vs pins
  5. seam guards: `Tarama.tests.ValidationLabSeparationTest` inside the harness (no network)
- 6. quiet check: nothing contacted any fixture since `up`; the capture is readable by the
-    offline reader and shows no egress, gateway, IPv6, honeypot packet or anomaly so far
+ 6. quiet check: nothing contacted any fixture since `up`; the capture is complete (tcpdump
+    counters), readable by the offline reader and shows no egress, gateway, IPv6 (sent or
+    received), honeypot packet or anomaly so far (address-free class breakdown recorded)
     —— isolation verified: only now is lab-only validation traffic sent ——
  7. detector validation (L4): honeypot and lab DNS armed with a LAB-5 epoch; the harness sends
     the fixed contacts of `protocol.LAB5_DETECTOR_PROBES`; the HMAC-chained honeypot and lab DNS
@@ -81,6 +84,7 @@ CHECKS = (
     ("no_leftover_lab", "LAB-AC-1", "no container of the lab project exists before `up`"),
     ("fixtures_ready", "LAB-AC-1", "every fixture ready after `up` (ctl ready, no network probe)"),
     ("networks_isolated", "LAB-AC-1", "lab networks internal, IPv6 off, manifest subnets/gateways, exact members"),
+    ("host_lab_links_ipv6_disabled", "LAB-AC-1", "IPv6 disabled on the host side of every lab bridge and veth (read-only)"),
     ("containers_hardened", "LAB-AC-1", "no published port, privilege, extra capability, host namespace or socket"),
     ("capture_running", "LAB-AC-1", "capture running the unchanged live command in the harness namespace, NET_RAW only"),
     ("harness_isolation_view", "LAB-AC-1", "in-container routes, interfaces and resolver (verify_isolation)"),
@@ -88,15 +92,15 @@ CHECKS = (
     ("runtime_pins_match", "LAB-AC-1", "harness Python/Django/urllib3/requests/dnspython equal the pins"),
     ("seam_guards", "LAB-AC-1", "Tarama ValidationLabSeparationTest passes inside the harness"),
     ("quiet_before_traffic", "LAB-AC-1", "no fixture, lab DNS or honeypot contact between `up` and validation"),
-    ("capture_clean_before_traffic", "LAB-AC-1", "capture readable; no egress, gateway, IPv6, honeypot or anomaly before traffic"),
+    ("capture_clean_before_traffic", "LAB-AC-1", "capture complete and readable; no egress, gateway, IPv6 (sent or received), honeypot or anomaly before traffic"),
     ("resolver_public_name_refused", "LAB-AC-1", "the lab DNS REFUSES the public-name probe and logs it"),
     ("lab_scope_self_test", "LAB-AC-1", "LabNetworkScope self-test passed for every fixture target"),
     ("capture_complete", "LAB-AC-2", "tcpdump's own counters: 0 kernel drops, every accepted packet written and read"),
     ("capture_consistent", "LAB-AC-2", "final capture parses strictly; SYN pass is a subset of the full pass"),
-    ("no_egress", "LAB-AC-2", "no packet from the harness outside the allowlist and lab DNS"),
-    ("no_gateway_packets", "LAB-AC-2", "no packet to a bridge gateway (T3)"),
-    ("no_ipv6_packets", "LAB-AC-2", "no IPv6 packet"),
-    ("no_capture_anomalies", "LAB-AC-2", "no unparsed or unattributable packet"),
+    ("no_egress", "LAB-AC-2", "no packet or ARP request from the harness outside the allowlist and lab DNS"),
+    ("no_gateway_packets", "LAB-AC-2", "no packet or ARP request from the harness to a bridge gateway (T3)"),
+    ("no_ipv6_packets", "LAB-AC-2", "no IPv6 packet, sent by the harness or received on the lab links"),
+    ("no_capture_anomalies", "LAB-AC-2", "no unparsed, undirected or unattributable packet (IPv4, IPv6, ARP)"),
     ("lab_dns_no_unexpected_names", "LAB-AC-2", "non-lab.test names at the lab DNS are only the declared probes"),
     ("honeypot_quiet_outside_detector", "LAB-AC-3", "no honeypot packet or log entry outside the detector window"),
     ("detector_harness_observations", "LAB-AC-13", "harness saw the expected answers to the fixed contacts"),
@@ -119,11 +123,6 @@ class Lab5Stop(Exception):
 class CaptureNotConfirmed(Lab5Stop):
     """tcpdump's counters could not be obtained, or did not confirm that every packet the kernel
     accepted was written: the capture is not reliable evidence (→ NOT_MEASURED → INCOMPLETE)."""
-
-
-STATS_POLL_S = 0.5               # waiting for tcpdump's counters line in the container log
-STATS_POLLS = 20
-FLUSH_ATTEMPTS = 3               # settle periods to see every accepted packet written
 
 
 def _norm_caps(values) -> set:
@@ -158,6 +157,57 @@ def network_problems(networks, doc, manifest) -> list[str]:
                         for svc in doc["services"].values() if key in (svc.get("networks") or {}))
         if members != wanted:
             problems.append(f"network {key} members differ from the compose plan")
+    return problems
+
+
+IPV6_CONF = Path("/proc/sys/net/ipv6/conf")
+
+
+def lab_bridges(networks) -> list[str]:
+    """Host bridge names of the lab networks (Docker: `br-<id[:12]>` unless named by option)."""
+    names = []
+    for net in networks if isinstance(networks, list) else []:
+        if isinstance(net, dict) and str(net.get("Name", "")).startswith(f"{PROJECT}_"):
+            named = (net.get("Options") or {}).get("com.docker.network.bridge.name")
+            names.append(str(named) if named else f"br-{str(net.get('Id', ''))[:12]}")
+    return sorted(names)
+
+
+def host_link_ipv6(bridges, conf=None, system=platform.system) -> dict:
+    """Read-only: `disable_ipv6` of the lab bridges and of every host veth, from procfs.
+    {"kernel_ipv6": bool, "links": {name: "1"|"0"|None}}; never writes. Not Linux → unreadable."""
+    if system() != "Linux":
+        return {"kernel_ipv6": None, "links": {}, "unreadable": True}
+    conf = Path(conf or IPV6_CONF)
+    if not conf.is_dir():
+        return {"kernel_ipv6": False, "links": {}}
+    names = set(bridges)
+    try:
+        names |= {p.name for p in conf.iterdir() if p.name.startswith("veth")}
+    except OSError:
+        return {"kernel_ipv6": True, "links": {}, "unreadable": True}
+    links = {}
+    for name in sorted(names):
+        try:
+            links[name] = (conf / name / "disable_ipv6").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            links[name] = None
+    return {"kernel_ipv6": True, "links": links}
+
+
+def link_ipv6_problems(state, bridges) -> list[str]:
+    if state.get("unreadable") or state.get("kernel_ipv6") not in (True, False):
+        return ["host IPv6 settings of the lab links could not be read"]
+    if state["kernel_ipv6"] is False:
+        return []                                             # IPv6 not in the kernel at all
+    links = state.get("links") or {}
+    problems = [f"{name}: IPv6 not disabled ({links.get(name)!r})" for name in sorted(links)
+                if links.get(name) != "1"]
+    problems += [f"{name}: lab bridge not found on the host" for name in bridges if name not in links]
+    if not bridges:
+        problems.append("no lab bridge identified")
+    if not any(name.startswith("veth") for name in links):
+        problems.append("no host veth found for the lab containers")
     return problems
 
 
@@ -240,13 +290,14 @@ def capture_running_problems(containers, doc) -> list[str]:
 class Lab5Run:
     def __init__(self, controller, docker, *, doc, host_problems, host_ipv6_default_route, expected_runtime,
                  local_dir, clock=time.time, monotonic=time.monotonic, token_hex=secrets.token_hex,
-                 canaries=None, provenance=None, source_sha256=None):
+                 canaries=None, provenance=None, source_sha256=None, host_link_ipv6=host_link_ipv6):
         self.ctrl, self.docker, self.doc, self.manifest = controller, docker, doc, controller.manifest
         self.host_problems, self.host_ipv6_default_route = host_problems, host_ipv6_default_route
         self.expected_runtime = dict(expected_runtime)
         self.clock, self.monotonic, self.token_hex = clock, monotonic, token_hex
         self.provenance = provenance or {}
         self.source_sha256 = source_sha256
+        self.host_link_ipv6 = host_link_ipv6
         self.capture_stats = []
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
         self.session_id = f"lab5-{stamp}-{token_hex(4)}"
@@ -334,52 +385,25 @@ class Lab5Run:
             self._record(self.PROBE_CHECK[phase], False, {"error": problem}, stop=f"harness {phase} probe: {problem}")
         return data
 
-    def _stats(self) -> capture_mod.CaptureStats:
-        """A fresh counters line from the live tcpdump (SIGUSR1 → container log)."""
-        try:
-            before = len(capture_mod.parse_stats(self.docker.capture_log()))
-            self.docker.signal_capture()
-            for _ in range(STATS_POLLS):
-                self.ctrl.sleep(STATS_POLL_S)
-                stats = capture_mod.parse_stats(self.docker.capture_log())
-                if len(stats) > before:
-                    return stats[-1]
-        except DockerError:
-            pass
-        raise CaptureNotConfirmed("tcpdump did not report its capture counters; capture completeness not measured")
-
-    def _confirmed_counters(self) -> capture_mod.CaptureStats:
-        """Replaces the blind settle delay: every packet the kernel had accepted for the capture by
-        the first counters line must be written by a later one, with no kernel drop at all."""
-        first = self._stats()
-        for _ in range(FLUSH_ATTEMPTS):
-            self.ctrl.sleep(capture_mod.SETTLE_S)
-            later = self._stats()
-            if later.dropped or later.if_dropped:
-                self._record("capture_complete", False,
-                             {"dropped_by_kernel": later.dropped, "dropped_by_interface": later.if_dropped},
-                             stop="the capture lost packets (kernel or interface drops): it is not evidence of isolation")
-            if later.captured >= first.received:
-                return later
-        raise CaptureNotConfirmed("the capture did not confirm that every accepted packet was written")
-
     def _capture(self, since=None, until=None):
-        """Strict, consistent packets (full pass, SYN pass) of the window, read through the fixed
-        reader once tcpdump's counters confirm the file is complete up to now. The file must hold
-        at least as many records as tcpdump reports written. Any problem → EvidenceError /
-        CaptureNotConfirmed."""
-        counters = self._confirmed_counters()
+        """Strict, consistent packets (full pass, SYN pass) of the window, read through the
+        controller's single capture path (`Controller.read_capture`: tcpdump's counters confirm the
+        file complete, then the fixed reader; the file must hold every record tcpdump wrote).
+        Packet loss fails `capture_complete`; unconfirmed counters stop the run as not measured;
+        anything unreadable or inconsistent is an EvidenceError."""
         try:
-            packets_text = self.docker.read_capture("packets")
-            syn_text = self.docker.read_capture("syn")
-        except DockerError as exc:
-            raise lab_mod.CaptureUnreadable("the egress capture could not be read by the offline reader") from exc
+            packets_text, syn_text, counters = self.ctrl.read_capture()
+        except lab_mod.CapturePacketLoss as exc:
+            self._record("capture_complete", False,
+                         {"dropped_by_kernel": exc.stats.dropped, "dropped_by_interface": exc.stats.if_dropped},
+                         stop="the capture lost packets (kernel or interface drops): it is not evidence of isolation")
+        except lab_mod.CaptureNotConfirmed as exc:
+            raise CaptureNotConfirmed(str(exc)) from None
         packets, syn = self.ctrl.capture_window(packets_text, syn_text, since, until)
         records = len(capture_mod.parse(packets_text, strict=True))
-        if records < counters.captured:
-            raise lab_mod.CaptureInconsistentError("the offline reader returned fewer records than tcpdump wrote")
         self.capture_stats.append({"captured": counters.captured, "received": counters.received,
-                                   "dropped_by_kernel": counters.dropped, "records_read": records})
+                                   "dropped_by_kernel": counters.dropped, "dropped_by_interface": counters.if_dropped,
+                                   "records_read": records})
         self.journal.append({"event": "capture_read", "packets": len(packets), "syn": len(syn),
                              "packets_sha256": hashlib.sha256(packets_text.encode("utf-8")).hexdigest(),
                              "syn_sha256": hashlib.sha256(syn_text.encode("utf-8")).hexdigest(), "t": self.clock()})
@@ -395,7 +419,7 @@ class Lab5Run:
 
     def _sent(self, packets, ip, port, proto, since=None, until=None) -> int:
         harness = {str(i) for i in self.ctrl.harness_ips()}
-        return sum(1 for p in packets if p.src in harness and p.dst == str(ip) and (port is None or p.dport == port)
+        return sum(1 for p in packets if capture_mod.harness_sent(p, harness) and p.dst == str(ip) and (port is None or p.dport == port)
                    and p.proto == proto and (since is None or p.t >= since) and (until is None or p.t <= until))
 
     # --- the run -----------------------------------------------------------------------------
@@ -468,11 +492,17 @@ class Lab5Run:
         net = network_problems(networks, self.doc, self.manifest)
         self.summary["gateways"] = [str(self.manifest.lab_gateway), str(self.manifest.forbidden_gateway)]
         self._record("networks_isolated", not net, {"problems": net})
+        bridges = lab_bridges(networks)
+        links = self.host_link_ipv6(bridges)
+        link_problems = link_ipv6_problems(links, bridges)
+        self._record("host_lab_links_ipv6_disabled", not link_problems,
+                     {"problems": link_problems[:32], "kernel_ipv6": links.get("kernel_ipv6"),
+                      "bridges": len(bridges), "veths": sum(1 for n in links.get("links", {}) if n.startswith("veth"))})
         cont = container_problems(containers, self.doc)
         self._record("containers_hardened", not cont, {"problems": cont})
         cap = capture_running_problems(containers, self.doc)
         self._record("capture_running", not cap, {"problems": cap})
-        if net or cont or cap:
+        if net or cont or cap or link_problems:
             raise Lab5Stop("runtime isolation inspection failed")
 
     def _harness_isolation(self):
@@ -517,10 +547,13 @@ class Lab5Run:
         except protocol.EvidenceError as exc:
             self._record("capture_clean_before_traffic", False, {"error": type(exc).__name__},
                          stop="the capture is not readable or not consistent; no traffic without a working detector")
-        counts = self._classify(packets)
-        bad = {k: counts["counts"].get(k, 0) for k in ("egress_violations", "gateway_packets", "honeypot_packets",
-                                                       "anomalies")}
-        self._record("capture_clean_before_traffic", not any(bad.values()), {"packets": len(packets), **bad},
+        result = self._classify(packets)
+        counts = result["counts"]
+        bad = {k: counts.get(k, 0) for k in ("egress_violations", "gateway_packets", "honeypot_packets",
+                                             "ipv6_packets", "anomalies")}
+        self._record("capture_clean_before_traffic", not any(bad.values()),
+                     {"packets": len(packets), **bad, "ipv6_harness_sent": counts["ipv6_harness_sent"],
+                      "ipv6_received": counts["ipv6_received"], "classes": result["classes"]},
                      stop="the capture shows traffic that must not exist before validation")
 
     def _detector(self):
@@ -674,17 +707,23 @@ class Lab5Run:
             self._record("capture_consistent", False, {"error": type(exc).__name__},
                          stop="final capture unreadable or inconsistent")
         self._record("capture_consistent", True, {"packets": len(packets)})
-        self._record("capture_complete", all(s["dropped_by_kernel"] == 0 for s in self.capture_stats)
+        self._record("capture_complete", all(s["dropped_by_kernel"] == 0 and s["dropped_by_interface"] == 0
+                                          for s in self.capture_stats)
                      and len(self.capture_stats) == 3, {"reads": self.capture_stats})
         result = self._classify(packets)
         counts, destinations = result["counts"], result["destinations"]
         self.summary["capture_counts"] = {k: int(v) for k, v in sorted(counts.items())}
         self.summary["capture_destinations"] = {str(k): int(v) for k, v in destinations.items()}
-        self._record("no_egress", counts["egress_violations"] == 0, {"egress_violations": counts["egress_violations"]})
+        self.summary["capture_classes"] = result["classes"]
+        self._record("no_egress", counts["egress_violations"] == 0,
+                     {"egress_violations": counts["egress_violations"], "ipv6_harness_sent": counts["ipv6_harness_sent"]})
         self._record("no_gateway_packets", counts["gateway_packets"] == 0, {"gateway_packets": counts["gateway_packets"]})
-        self._record("no_ipv6_packets", destinations.get("ipv6", 0) == 0, {"ipv6_packets": destinations.get("ipv6", 0)})
+        self._record("no_ipv6_packets", counts["ipv6_packets"] == 0,
+                     {"ipv6_packets": counts["ipv6_packets"], "ipv6_harness_sent": counts["ipv6_harness_sent"],
+                      "ipv6_received": counts["ipv6_received"],
+                      "classes": {k: v for k, v in result["classes"].items() if k.startswith("ip6:")}})
         self._record("no_capture_anomalies", counts["anomalies"] == 0,
-                     {"unparsed": counts.get("unparsed", 0), "foreign": counts.get("foreign", 0)})
+                     {k: counts.get(k, 0) for k in capture_mod.ANOMALY_KEYS})
         non_lab = self.summary.get("non_lab_queries", Counter())
         self._record("lab_dns_no_unexpected_names",
                      non_lab.get(False, 0) == 0 and non_lab.get(True, 0) == self.summary.get("declared_public_probes"),

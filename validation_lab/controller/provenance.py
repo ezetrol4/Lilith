@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from validation_lab.protocol import REQUIRED_PROVENANCE_CHECKS as REQUIRED_CHECKS
@@ -20,11 +21,98 @@ def sha256_file(path) -> str | None:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
 
 
+GIT_TIMEOUT_S = 30
+
+
+class GitError(RuntimeError):
+    """A git command did not give a usable answer; `kind` says why (see `GitState`)."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _git_failure(args, result) -> GitError:
+    err = (result.stderr or "").lower()
+    if "dubious ownership" in err:
+        return GitError("ownership_refused", f"git {args[0]}: repository ownership refused (dubious ownership)")
+    if "not a git repository" in err:
+        return GitError("not_a_repository", f"git {args[0]}: not a git repository")
+    return GitError("git_failed", f"git {args[0]} failed (exit {result.returncode})")
+
+
 def git(repo_root, *args, runner=subprocess.run) -> str:
-    result = runner(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False, shell=False)
+    """stdout of one local git command. Git's own safety checks (repository ownership, ...) stay
+    in force: nothing here sets safe.directory, changes ownership or overrides configuration."""
+    try:
+        result = runner(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False,
+                        shell=False, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitError("git_unavailable", f"git {args[0]} could not be run ({type(exc).__name__})") from None
     if result.returncode != 0:
-        raise RuntimeError(f"git {args[0]} failed")
+        raise _git_failure(args, result)
     return result.stdout.strip()
+
+
+_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+GIT_HINTS = {
+    "ownership_refused": "git refused the repository because it is owned by another user. Run the controller "
+                         "from the repository owner's account as `sudo python3 -m validation_lab.controller ...` "
+                         "(git trusts root only through the owner's SUDO_UID; nested sudo or `su` loses it). "
+                         "Do not add safe.directory or change ownership.",
+    "not_a_repository": "the controller is not running inside a git checkout; transfer the reviewed commit with "
+                        "a git bundle and run from its clone",
+    "no_commit": "the repository has no commit at HEAD; check out the reviewed commit",
+    "dirty": "the working tree has uncommitted or untracked changes; evidence could not be attributed to a "
+             "reviewed commit (commit nothing on the VM: re-clone the reviewed commit)",
+    "git_unavailable": "git is not installed or could not be run",
+    "git_failed": "a git command failed; check `git status` as the repository owner",
+}
+
+
+@dataclass(frozen=True)
+class GitState:
+    """The checkout's provenance. status: clean | dirty | no_commit | ownership_refused |
+    not_a_repository | git_unavailable | git_failed (only `clean` attributes evidence to a commit)."""
+    status: str
+    head: str | None = None
+    changed_entries: int | None = None
+
+    @property
+    def clean(self) -> bool:
+        return self.status == "clean"
+
+    def problem(self) -> str | None:
+        if self.clean:
+            return None
+        detail = f" ({self.changed_entries} changed entr{'y' if self.changed_entries == 1 else 'ies'})" \
+            if self.status == "dirty" else ""
+        return f"git provenance: {self.status}{detail}: {GIT_HINTS[self.status]}"
+
+    def as_dict(self) -> dict:
+        return {"status": self.status, "head": self.head, "changed_entries": self.changed_entries}
+
+
+def git_state(repo_root, runner=subprocess.run) -> GitState:
+    """Read-only: HEAD commit and working-tree state, each failure kept distinct."""
+    try:
+        result = runner(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                        capture_output=True, text=True, check=False, shell=False, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return GitState("git_unavailable")
+    if result.returncode != 0:
+        if result.returncode == 1 and not (result.stderr or "").strip():
+            return GitState("no_commit")                         # --verify --quiet: no HEAD commit
+        return GitState(_git_failure(("rev-parse",), result).kind)
+    head = (result.stdout or "").strip()
+    if not _SHA.fullmatch(head):
+        return GitState("git_failed")
+    try:
+        status = git(repo_root, "status", "--porcelain", "--untracked-files=normal", runner=runner)
+    except GitError as exc:
+        return GitState(exc.kind, head)
+    changed = len([line for line in status.splitlines() if line.strip()])
+    return GitState("dirty" if changed else "clean", head, changed)
 
 
 def expected_runtime(repo_root) -> dict:

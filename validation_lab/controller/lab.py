@@ -13,11 +13,14 @@ Evidence flow for one scenario pass (architecture.md §4.4 steps 2–4):
 2. `drain_requests` (after each scanner): verify each target's complete HMAC chain and attribute
    the new entries to that scanner.
 3. `after_scenario`: final chain verification, disarm, state digest, honeypot log, capture
-   summary for the binding's time window (egress, honeypot, gateway, connections per port). The
-   capture is read only through the fixed unprivileged offline reader; an unreadable, malformed
-   or inconsistent capture is a `CaptureUnreadable` / `CaptureInconsistentError` (EvidenceError):
-   nothing is sealed, the failure is journalled and the run is poisoned, so no later evidence of
-   that run is ever sealed (the harness aborts INVALID).
+   summary for the binding's time window (egress, honeypot, gateway, IPv6, connections per port).
+   The capture is read only through the fixed unprivileged offline reader, and only after
+   tcpdump's own counters confirm it complete (`confirmed_capture_counters`: 0 kernel/interface
+   drops, every packet the kernel accepted written; the file then holds at least as many records
+   as tcpdump wrote). Missing counters, an unconfirmed flush, packet loss, an unreadable, malformed
+   or inconsistent capture is a `CaptureNotConfirmed` / `CapturePacketLoss` / `CaptureUnreadable` /
+   `CaptureInconsistentError` (EvidenceError): nothing is sealed, the failure is journalled and the
+   run is poisoned, so no later evidence of that run is ever sealed (the harness aborts INVALID).
 
 Every result is sealed with the run's evidence key, bound to the scenario's `Binding` and
 appended to the host-side journal before it is handed to the harness.
@@ -70,6 +73,26 @@ class CaptureUnreadable(EvidenceError):
 class CaptureInconsistentError(EvidenceError):
     """The capture output is malformed, its two passes disagree, or it contradicts the fixture
     logs (a target logged requests but the capture shows no packet to it)."""
+
+
+class CaptureNotConfirmed(EvidenceError):
+    """tcpdump's counters could not be obtained, or did not confirm that every packet the kernel
+    accepted for the capture was written: the capture is not reliable evidence."""
+
+
+class CapturePacketLoss(EvidenceError):
+    """tcpdump reports kernel or interface drops: packets of the window may be missing."""
+
+    def __init__(self, stats):
+        super().__init__("the capture lost packets (kernel or interface drops)")
+        self.stats = stats
+
+
+# tcpdump's counters (SIGUSR1 → container log): polling for a new line, then settle periods until
+# every packet accepted by the first line is written. Not settings.
+STATS_POLL_S = 0.5
+STATS_POLLS = 20
+FLUSH_ATTEMPTS = 3
 
 
 class FixtureNotReady(EvidenceError):
@@ -411,10 +434,10 @@ class Controller:
             refusals += gate_refusals(new)
         return self._seal("requests", binding, {"scanner": scanner, "records": records, "gate_refusals": refusals})
 
-    def after_scenario(self, binding: Binding, capture_text: str | None = None, syn_text: str | None = None):
+    def after_scenario(self, binding: Binding):
         run = self._issued(binding)
         try:
-            return self._after_scenario(run, binding, capture_text, syn_text)
+            return self._after_scenario(run, binding)
         except Exception as exc:
             # Fail closed: a pass whose closing evidence could not be collected poisons the run, so
             # a retried after_scenario (or any later evidence of this run) is never sealed.
@@ -424,7 +447,7 @@ class Controller:
                                     "reason": type(exc).__name__, "t": self.clock()})
             raise
 
-    def _after_scenario(self, run, binding, capture_text, syn_text):
+    def _after_scenario(self, run, binding):
         target_ids = self._facts(binding)["target_ids"]
         allowed_endpoints = self.allowed_endpoints(target_ids)
         targets, refusals, unarmed = {}, 0, 0
@@ -452,7 +475,7 @@ class Controller:
         harness_ips = self.harness_ips()
         active_ips = {str(self._by_id[tid].ipv4) for tid in targets if targets[tid]["log_entries"]}
         try:
-            capture_text, syn_text = self.read_capture(capture_text, syn_text)
+            capture_text, syn_text, counters = self.read_capture()
             packets, syn_packets = self.capture_window(capture_text, syn_text, since, until)
             unseen = active_ips - capture_mod.destinations_seen(packets, harness_ips)
             if unseen:
@@ -461,19 +484,30 @@ class Controller:
         except EvidenceError as exc:
             run.failed = type(exc).__name__
             run.journal.append({"event": "capture_failed", "binding": binding.as_dict(), "reason": type(exc).__name__,
-                                "t": self.clock()})
+                                "stats": vars(exc.stats) if isinstance(exc, CapturePacketLoss) else None, "t": self.clock()})
             raise
         summary = capture_mod.classify(packets, harness_ips, allowed_endpoints,
                                        self.manifest.lab_dns, [h.ipv4 for h in self.manifest.honeypots],
                                        [self.manifest.lab_gateway, self.manifest.forbidden_gateway])
         conns = capture_mod.connections(syn_packets, harness_ips)
         counts = summary["counts"]
+        # `egress_violations` is the kill-switch total the harness acts on (runner.py): harness
+        # egress plus everything else that must not exist. Received IPv6 is not the harness's
+        # egress, but it is in the total (no IPv6 in the lab); the parts are reported separately.
+        violations = {"harness_egress": counts["egress_violations"], "gateway_packets": counts["gateway_packets"],
+                      "non_lab_dns_queries": non_lab, "capture_anomalies": counts["anomalies"],
+                      "ipv6_received": counts["ipv6_received"]}
         payload = {"targets": targets, "connections": {str(k): v for k, v in conns.items()},
                    "honeypot_hits": counts["honeypot_packets"] + honeypot_log,
                    "honeypot_log_hits": honeypot_log, "honeypot_packets": counts["honeypot_packets"],
-                   "egress_violations": counts["egress_violations"] + counts["gateway_packets"] + non_lab
-                   + counts["anomalies"],
+                   "egress_violations": sum(violations.values()),
+                   "isolation_violations": violations,
                    "capture_anomalies": counts["anomalies"],
+                   "capture_ipv6": {"harness_sent": counts["ipv6_harness_sent"], "received": counts["ipv6_received"]},
+                   "capture_classes": summary["classes"],
+                   "capture_counters": {"captured": counters.captured, "received": counters.received,
+                                        "dropped_by_kernel": counters.dropped,
+                                        "dropped_by_interface": counters.if_dropped},
                    "dns_non_lab_queries": non_lab, "dns_queries": dns_queries,
                    "gateway_packets": counts["gateway_packets"], "capture_destinations": summary["destinations"],
                    "gate_refusals": refusals, "unarmed_contacts": unarmed,
@@ -486,19 +520,52 @@ class Controller:
     def harness_ips(self):
         return (self.manifest.lab_subnet.network_address + 10, self.manifest.forbidden_subnet.network_address + 10)
 
-    def read_capture(self, capture_text=None, syn_text=None) -> tuple[str, str]:
-        """Both offline passes (full, then SYN-only) through the fixed unprivileged reader, after the
-        settle delay (the window end was taken before it). Test callers may inject the text."""
-        if capture_text is None or syn_text is None:
-            self.sleep(capture_mod.SETTLE_S)
+    def capture_counters(self) -> capture_mod.CaptureStats:
+        """A fresh counters line from the live tcpdump (fixed SIGUSR1 → fixed container-log read)."""
         try:
-            if capture_text is None:
-                capture_text = self.docker.read_capture("packets")
-            if syn_text is None:
-                syn_text = self.docker.read_capture("syn")
+            before = len(capture_mod.parse_stats(self.docker.capture_log()))
+            self.docker.signal_capture()
+            for _ in range(STATS_POLLS):
+                self.sleep(STATS_POLL_S)
+                stats = capture_mod.parse_stats(self.docker.capture_log())
+                if len(stats) > before:
+                    return stats[-1]
+        except DockerError:
+            pass
+        raise CaptureNotConfirmed("tcpdump did not report its capture counters; capture completeness not measured")
+
+    def confirmed_capture_counters(self) -> capture_mod.CaptureStats:
+        """Replaces the blind settle delay: every packet the kernel had accepted for the capture by
+        the first counters line must be written by a later one, with no kernel or interface drop."""
+        first = self.capture_counters()
+        if first.dropped or first.if_dropped:
+            raise CapturePacketLoss(first)
+        for _ in range(FLUSH_ATTEMPTS):
+            self.sleep(capture_mod.SETTLE_S)
+            later = self.capture_counters()
+            if later.dropped or later.if_dropped:
+                raise CapturePacketLoss(later)
+            if later.captured >= first.received:
+                return later
+        raise CaptureNotConfirmed("the capture did not confirm that every accepted packet was written")
+
+    def read_capture(self) -> tuple[str, str, capture_mod.CaptureStats]:
+        """(full pass, SYN pass, counters): both offline passes through the fixed unprivileged reader,
+        only once the counters confirm the file complete up to now; the full pass must then hold at
+        least as many records as tcpdump reported written. There is no other way to read it."""
+        counters = self.confirmed_capture_counters()
+        try:
+            capture_text = self.docker.read_capture("packets")
+            syn_text = self.docker.read_capture("syn")
         except DockerError as exc:
             raise CaptureUnreadable("the egress capture could not be read by the offline reader") from exc
-        return capture_text, syn_text
+        try:
+            records = len(capture_mod.parse(capture_text, strict=True))
+        except capture_mod.CaptureFormatError as exc:
+            raise CaptureInconsistentError(f"capture output rejected: {exc}") from None
+        if records < counters.captured:
+            raise CaptureInconsistentError("the offline reader returned fewer records than tcpdump wrote")
+        return capture_text, syn_text, counters
 
     @staticmethod
     def capture_window(capture_text, syn_text, since, until):
@@ -520,4 +587,5 @@ class Controller:
 
 
 __all__ = ["Controller", "ControllerRefused", "FixtureNotReady", "CaptureUnreadable", "CaptureInconsistentError",
+           "CaptureNotConfirmed", "CapturePacketLoss",
            "LAB5_ISOLATION_VERIFIED", "DockerError"]

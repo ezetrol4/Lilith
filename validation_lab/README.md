@@ -48,10 +48,20 @@ then a snapshot, then Phase B (isolated execution) with the adapter removed whil
      Debian packages (openssl, tcpdump) and `requirements.txt` are installed at build time;
      record their versions. Then shut down and snapshot the VM.
 3. **Isolation dry run (Phase B, LAB-5; no scans):**
-   `python -m validation_lab.controller lab5 --evidence <dir>` (architecture §4.7).
+   `python -m validation_lab.controller lab5 --evidence <dir>` (architecture §4.7, §4.8).
+   - **Host IPv6 prerequisite (operator, per boot):** `sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1`
+     before `up`/`lab5`. Docker's lab bridges and veths inherit it; without it they emit IPv6
+     Router Solicitations / MLD onto the lab links and LAB-5 fails. The controller only *reads* it
+     (`up` and `lab5` refuse when it is missing) and never changes host settings. It is not
+     persistent; restore the snapshot after the run.
+   - Run it as `sudo python3 -m validation_lab.controller lab5 --evidence <dir>` **directly from
+     the repository owner's account** (nested `sudo`/`su` makes git refuse the repository:
+     "dubious ownership"). Never add `safe.directory` or change ownership.
    - Runs the `up` pre-checks, plus: no IPv6 default route, the base image carries the locked digest,
-     a clean checkout of a commit, and no lab container left over. The harness image must carry
-     exactly this tree's code.
+     a clean checkout of a commit (git failures, ownership refusal, dirty tree, missing commit and
+     a prepare/source mismatch are reported separately), and no lab container left over. The
+     harness image must carry exactly this tree's code. After `up`, IPv6 must be disabled on the
+     host side of every lab bridge and veth.
    - Starts the lab offline and inspects networks and containers through the Docker API.
    - Has the harness verify its own isolation and run the seam tests, then checks that nothing was
      contacted. **Only then is lab-only traffic sent.**
@@ -63,13 +73,18 @@ then a snapshot, then Phase B (isolated execution) with the adapter removed whil
      `journal.jsonl` and `SHA256SUMS`.
    - Exit codes: 0 PASS, 3 INCOMPLETE, 2 FAIL (also on cleanup failure; then run `controller down`).
    - Capture completeness comes from tcpdump's own counters (fixed `SIGUSR1` + container log):
-     any kernel drop is FAIL, unconfirmed completeness is INCOMPLETE.
+     any kernel or interface drop is FAIL, unconfirmed completeness is INCOMPLETE. Packets are
+     attributed by interface and direction: received IPv6 is not called harness egress but still
+     fails the no-IPv6 check; harness ARP for a gateway is a gateway contact; every packet is
+     counted in an address-free class breakdown.
    - Copy the bundle off the VM before restoring the snapshot (a restore discards it).
 
    `controller up` / `controller down` remain for manual inspection. The capture is only ever
    read through the fixed unprivileged reader (`docker compose exec -T --user 65534:65534
    egress-capture tcpdump -nn -tt -q -r /capture/raw.pcap`).
-4. **Scans (LAB-6 and later):** refused until LAB-5 sign-off. The scenario manifest must be
+4. **Scans (LAB-6 and later):** refused until LAB-5 sign-off. Each scenario's closing evidence uses
+   the same counters-confirmed capture read (no blind delay); unreliable capture evidence is never
+   sealed and poisons the run. The scenario manifest must be
    frozen first (`controller freeze <dir>`, with a `CHANGES.md` entry).
 
 ## Running the offline tests

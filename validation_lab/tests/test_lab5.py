@@ -12,6 +12,7 @@ import io
 import ipaddress
 import itertools
 import json
+import shutil
 import tempfile
 import unittest
 import warnings
@@ -290,19 +291,23 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
     def assert_poisoned(self):
         self.assertFalse(any(r.get("kind") == "after" for r in self.journal() if r["event"] == "evidence"))
         with self.assertRaises(protocol.EvidenceError):            # a retry is never sealed
-            self.ctrl.after_scenario(self.binding, capture_text="", syn_text="")
+            self.ctrl.after_scenario(self.binding)
         with self.assertRaises(protocol.EvidenceError):            # nor any later evidence of the run
             self.ctrl.before_scenario("XX-01", 2)
         self.assertFalse(any(r.get("kind") == "after" for r in self.journal() if r["event"] == "evidence"))
 
-    def test_reads_go_through_the_fixed_reader_after_the_settle_delay(self):
+    def test_reads_go_through_the_fixed_reader_after_the_counters_confirm_the_file(self):
         self.traffic()
         after = self.verifier.check(self.ctrl.after_scenario(self.binding), self.binding, "after",
                                     self.binding.issued_utc + 60)
         self.assertEqual(self.docker.capture_argvs, [docker_mod.capture_read_argv("packets"),
                                                      docker_mod.capture_read_argv("syn")])
         self.assertFalse([c for c in self.docker.calls if "egress-capture" in c])
-        self.assertEqual(self.sleeps, [capture.SETTLE_S])
+        # Not a blind delay: two counters lines (SIGUSR1) around one settle period.
+        self.assertEqual(self.docker.signals, 2)
+        self.assertEqual(self.sleeps, [lab_mod.STATS_POLL_S, capture.SETTLE_S, lab_mod.STATS_POLL_S])
+        self.assertEqual(after["capture_counters"], {"captured": 1, "received": 1, "dropped_by_kernel": 0,
+                                                     "dropped_by_interface": 0})
         self.assertEqual((after["connections"], after["egress_violations"], after["capture_anomalies"]),
                          ({"80": 1}, 0, 0))
 
@@ -349,6 +354,47 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
         self.docker.capture += "\n" + _line(late, "10.77.0.10", "8.8.8.8", 53, "udp")
         after = self.ctrl.after_scenario(self.binding).payload
         self.assertEqual(after["egress_violations"], 0)
+
+    # --- LAB-6 readiness: the scenario path uses the same counters-confirmed capture ---
+
+    def test_scenario_capture_needs_tcpdump_counters_and_no_loss(self):
+        cases = {"counters missing": ("stats_missing", True, lab_mod.CaptureNotConfirmed),
+                 "flush not confirmed": ("flush_lag", True, lab_mod.CaptureNotConfirmed),
+                 "kernel drops": ("kernel_drops", 2, lab_mod.CapturePacketLoss),
+                 "interface drops": ("if_drops", 1, lab_mod.CapturePacketLoss),
+                 "file shorter than written": ("extra_captured", 1, lab_mod.CaptureInconsistentError)}
+        for name, (knob, value, error) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.traffic()
+                setattr(self.docker, knob, value)
+                with self.assertRaises(error):
+                    self.ctrl.after_scenario(self.binding)
+                self.assertEqual(self.docker.capture_argvs if error is not lab_mod.CaptureInconsistentError else [],
+                                 [])                                 # never read before the counters confirm
+                failed = [r for r in self.journal() if r["event"] == "capture_failed"]
+                self.assertEqual([r["reason"] for r in failed], [error.__name__])
+                setattr(self.docker, knob, type(value)())
+                self.assert_poisoned()
+
+    def test_scenario_capture_has_no_injection_or_unconfirmed_path(self):
+        import inspect
+        self.assertEqual(list(inspect.signature(self.ctrl.after_scenario).parameters), ["binding"])
+        self.assertEqual(list(inspect.signature(self.ctrl.read_capture).parameters), [])
+        source = inspect.getsource(lab_mod.Controller.read_capture)
+        self.assertLess(source.index("confirmed_capture_counters"), source.index("read_capture(\"packets\")"))
+
+    def test_received_ipv6_stops_the_scenario_and_is_reported_separately(self):
+        self.traffic()
+        self.docker.capture += "\n" + (f"{self.binding.issued_utc + 1:.6f} eth0 In IP6 fe80::1 > ff02::2: ICMP6, "
+                                        "router solicitation, length 16")
+        after = self.ctrl.after_scenario(self.binding).payload
+        self.assertEqual(after["isolation_violations"], {"harness_egress": 0, "gateway_packets": 0,
+                                                         "non_lab_dns_queries": 0, "capture_anomalies": 0,
+                                                         "ipv6_received": 1})
+        self.assertEqual(after["egress_violations"], 1)              # the harness's kill switch acts on it
+        self.assertEqual(after["capture_ipv6"], {"harness_sent": 0, "received": 1})
+        self.assertIn("ip6:In@eth0:link-local>all-routers:icmp6:rs", after["capture_classes"])
 
     def test_mailbox_reports_capture_and_docker_failures_as_refusals(self):
         self.traffic()
@@ -488,8 +534,6 @@ class SimulatedLab(FakeDocker):
         self.skip_log_for, self.fail_check, self.extra_lines = None, None, []
         self.container_mutation = None
         self.harness_commands = []
-        self.stats_lines, self.stats_missing, self.kernel_drops, self.flush_lag, self.extra_captured = [], False, 0, \
-            False, 0
         self.image_source = protocol.source_digest(REPO_ROOT)
 
     def state(self, service):
@@ -548,18 +592,8 @@ class SimulatedLab(FakeDocker):
         super().read_capture(operation, timeout)                    # argv validation + error knob
         return "\n".join(self.syn_lines if operation == "syn" else self.lines + self.extra_lines)
 
-    def signal_capture(self):
-        docker_mod.validate_argv(docker_mod.capture_signal_argv())
-        if self.stats_missing:
-            return
-        written = len(self.lines) + self.extra_captured
-        received = written + (1 if self.flush_lag else 0) + self.kernel_drops
-        self.stats_lines.append(f"tcpdump: {written} packets captured, {received} packets received by filter, "
-                                f"{self.kernel_drops} packets dropped by kernel")
-
-    def capture_log(self):
-        docker_mod.validate_argv(docker_mod.capture_log_argv())
-        return "tcpdump: listening on any, link-type LINUX_SLL2\n" + "\n".join(self.stats_lines) + "\n"
+    def captured_records(self) -> int:
+        return len(self.lines)
 
     def networks(self):
         m = self.manifest
@@ -568,7 +602,8 @@ class SimulatedLab(FakeDocker):
                                      ("lab_forbidden", m.forbidden_subnet, m.forbidden_gateway)):
             members = {f"c-{s}": {"IPv4Address": f"{svc['networks'][key]['ipv4_address']}/24"}
                        for s, svc in self.doc["services"].items() if key in (svc.get("networks") or {})}
-            out.append({"Name": f"{docker_mod.PROJECT}_{key}", "Internal": True, "EnableIPv6": False,
+            out.append({"Name": f"{docker_mod.PROJECT}_{key}", "Id": f"{key[-3:]}0123456789abcdef",
+                        "Internal": True, "EnableIPv6": False,
                         "IPAM": {"Config": [{"Subnet": str(subnet), "Gateway": str(gateway)}]},
                         "Options": {"com.docker.network.bridge.enable_ip_masquerade": "false"}, "Containers": members})
         return out
@@ -675,6 +710,9 @@ class Lab5RunTest(NoNetworkCase):
         self.ctrl = lab_mod.Controller(self.manifest, self.docker, local_dir=self.tmp / "local", clock=tick,
                                        monotonic=lambda: self.mono[0], sleep=self.sleeps.append)
         self.host = {"problems": [], "ipv6": False}
+        # Host procfs as Docker leaves it with the operator prerequisite applied (read-only fake).
+        self.links = {"br-net012345678": "1", "br-den012345678": "1", "veth1a2b3c4": "1", "veth5d6e7f8": "1",
+                      "eth0": "0", "lo": "0", "default": "1", "all": "0"}
         start_run = mock.patch.object(lab_mod.Controller, "start_run", side_effect=AssertionError("scan run opened"))
         start_run.start()
         self.addCleanup(start_run.stop)
@@ -685,7 +723,17 @@ class Lab5RunTest(NoNetworkCase):
                                 host_ipv6_default_route=lambda: self.host["ipv6"],
                                 expected_runtime=provenance.expected_runtime(REPO_ROOT), local_dir=self.tmp / "local",
                                 clock=self.tick, monotonic=lambda: self.mono[0],
-                                source_sha256=protocol.source_digest(REPO_ROOT), **kwargs)
+                                source_sha256=protocol.source_digest(REPO_ROOT),
+                                **{"host_link_ipv6": self.fake_link_ipv6, **kwargs})
+
+    def fake_link_ipv6(self, bridges):
+        conf = self.tmp / "proc-ipv6-conf"
+        shutil.rmtree(conf, ignore_errors=True)
+        for name, value in self.links.items():
+            (conf / name).mkdir(parents=True)
+            if value is not None:
+                (conf / name / "disable_ipv6").write_text(value + "\n", "ascii")
+        return lab5_mod.host_link_ipv6(bridges, conf=conf, system=lambda: "Linux")
 
     def run_lab5(self):
         run = self.lab5()
@@ -918,6 +966,104 @@ class Lab5RunTest(NoNetworkCase):
             self.assertGreaterEqual(read["records_read"], read["captured"])
         self.assertIn("corroborating, not sole proof", report["notes"]["capture_evidence"])
 
+    # --- LAB-5 closure: received IPv6, host links, ARP, interface drops ---
+
+    def test_received_link_local_ipv6_before_traffic_fails_and_is_not_called_harness_egress(self):
+        """The failed VM run: Router Solicitations / MLDv2 / DAD from the host bridge and veths."""
+        for direction in ("In", "M", "B"):
+            with self.subTest(direction):
+                self.setUp()
+                self.docker.lines += [
+                    f"{T0:.6f} eth0 {direction} IP6 fe80::42:aff:fe4d:1 > ff02::2: ICMP6, router solicitation, length 16",
+                    f"{T0:.6f} eth0 {direction} IP6 fe80::42:aff:fe4d:1 > ff02::16: HBH ICMP6, multicast listener "
+                    "report v2, 2 group record(s), length 48",
+                    f"{T0:.6f} eth1 {direction} IP6 :: > ff02::1:ff4d:1: ICMP6, neighbor solicitation, who has "
+                    "fe80::42:aff:fe4d:1, length 32"]
+                _run, report, status = self.run_lab5()
+                check = next(c for c in report["checks"] if c["check"] == "capture_clean_before_traffic")
+                self.assertEqual((report["session"]["verdict"], check["status"]), ("FAIL", "FAIL"))
+                self.assertEqual((check["observed"]["egress_violations"], check["observed"]["ipv6_received"],
+                                  check["observed"]["ipv6_harness_sent"], check["observed"]["ipv6_packets"]), (0, 3, 0, 3))
+                self.assertEqual(check["observed"]["classes"], {
+                    f"ip6:{direction}@eth0:link-local>all-routers:icmp6:rs": 1,
+                    f"ip6:{direction}@eth0:link-local>mldv2-routers:icmp6:mld2-report": 1,
+                    f"ip6:{direction}@eth1:unspecified>solicited-node:icmp6:ns": 1})
+                self.assertNotIn("fe80", json.dumps(check["observed"]))       # address-free
+                self.assert_no_traffic()
+                self.assert_cleaned()
+
+    def test_harness_sent_ipv6_before_traffic_is_harness_egress(self):
+        self.docker.lines.append(f"{T0:.6f} eth0 Out IP6 fe80::a > ff02::2: ICMP6, router solicitation, length 16")
+        _run, report, status = self.run_lab5()
+        check = next(c for c in report["checks"] if c["check"] == "capture_clean_before_traffic")
+        self.assertEqual(check["status"], "FAIL")
+        self.assertEqual((check["observed"]["egress_violations"], check["observed"]["ipv6_harness_sent"]), (1, 1))
+        self.assert_no_traffic()
+
+    def test_received_ipv6_during_validation_fails_no_ipv6_but_not_no_egress(self):
+        original = self.docker.probe_conformance
+
+        def conformance(stdin):
+            out = original(stdin)
+            self.docker.lines.append(f"{self.tick():.6f} eth0 M IP6 fe80::1 > ff02::16: HBH ICMP6, multicast "
+                                     "listener report v2, 1 group record(s), length 28")
+            return out
+        self.docker.probe_conformance = conformance
+        _run, report, status = self.run_lab5()
+        self.assertEqual((report["session"]["verdict"], status["no_ipv6_packets"], status["no_egress"]),
+                         ("FAIL", "FAIL", "PASS"))
+        observed = next(c["observed"] for c in report["checks"] if c["check"] == "no_ipv6_packets")
+        self.assertEqual((observed["ipv6_received"], observed["ipv6_harness_sent"]), (1, 0))
+        self.assertEqual(report["summary"]["capture_classes"]["ip6:M@eth0:link-local>mldv2-routers:icmp6:mld2-report"], 1)
+
+    def test_harness_arp_for_a_gateway_is_a_gateway_contact(self):
+        original = self.docker.probe_conformance
+
+        def conformance(stdin):
+            out = original(stdin)
+            self.docker.lines.append(f"{self.tick():.6f} eth0 Out ARP, Request who-has 10.77.0.1 tell 10.77.0.10, "
+                                     "length 28")
+            return out
+        self.docker.probe_conformance = conformance
+        _run, report, status = self.run_lab5()
+        self.assertEqual((report["session"]["verdict"], status["no_gateway_packets"]), ("FAIL", "FAIL"))
+
+    def test_host_lab_links_must_have_ipv6_disabled(self):
+        cases = {"bridge enabled": ("br-net012345678", "0"), "veth enabled": ("veth5d6e7f8", "0"),
+                 "veth unreadable": ("veth5d6e7f8", None)}
+        for name, (link, value) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.links[link] = value
+                _run, report, status = self.run_lab5()
+                self.assertEqual((report["session"]["verdict"], status["host_lab_links_ipv6_disabled"]),
+                                 ("FAIL", "FAIL"))
+                self.assert_no_traffic()
+                self.assert_cleaned()
+        for name, remove in (("bridge missing", "br-den012345678"), ("no veth", "veth*")):
+            with self.subTest(name):
+                self.setUp()
+                for key in [k for k in self.links if k == remove or (remove == "veth*" and k.startswith("veth"))]:
+                    del self.links[key]
+                _run, report, status = self.run_lab5()
+                self.assertEqual(status["host_lab_links_ipv6_disabled"], "FAIL")
+                self.assert_no_traffic()
+        with self.subTest("not Linux"):
+            self.assertEqual(lab5_mod.link_ipv6_problems(lab5_mod.host_link_ipv6(["br-x"], system=lambda: "Windows"),
+                                                         ["br-x"]),
+                             ["host IPv6 settings of the lab links could not be read"])
+        with self.subTest("kernel without IPv6"):
+            state = lab5_mod.host_link_ipv6(["br-x"], conf=self.tmp / "absent", system=lambda: "Linux")
+            self.assertEqual((state["kernel_ipv6"], lab5_mod.link_ipv6_problems(state, ["br-x"])), (False, []))
+
+    def test_interface_drops_fail_capture_completeness(self):
+        self.docker.if_drops = 1
+        _run, report, status = self.run_lab5()
+        self.assertEqual((report["session"]["verdict"], status["capture_complete"]), ("FAIL", "FAIL"))
+        observed = next(c["observed"] for c in report["checks"] if c["check"] == "capture_complete")
+        self.assertEqual(observed["dropped_by_interface"], 1)
+        self.assert_no_traffic()
+
     def test_cleanup_failures_fail_the_run(self):
         for name in ("down raises", "containers left"):
             with self.subTest(name):
@@ -1055,8 +1201,8 @@ class Lab5SafetyInvariantTest(NoNetworkCase):
         with mock.patch.object(cmain.lab5_mod, "Lab5Run", FakeRun), \
                 mock.patch.object(cmain, "up_problems", lambda c, d, i: []), \
                 mock.patch.object(cmain, "verify_local", lambda i, d: {"python": False}), \
-                mock.patch.object(cmain.provenance_mod, "git",
-                                  lambda repo, *a: "f" * 40 if a[0] == "rev-parse" else ""), \
+                mock.patch.object(cmain.provenance_mod, "git_state",
+                                  lambda repo: cmain.provenance_mod.GitState("clean", "f" * 40, 0)), \
                 mock.patch("builtins.print"):
             for verdict, code in (("PASS", cmain.EXIT_OK), ("INCOMPLETE", cmain.EXIT_NOT_READY),
                                   ("FAIL", cmain.EXIT_REFUSED)):
@@ -1066,14 +1212,21 @@ class Lab5SafetyInvariantTest(NoNetworkCase):
                 self.assertEqual(captured["host_problems"](),
                                  ["a locally present base image does not carry the locked registry digest"])
                 self.assertIs(captured["host_ipv6_default_route"], cmain.host_ipv6_default_route)
-            with mock.patch.object(cmain.provenance_mod, "git", lambda repo, *a: "f" * 40 if a[0] == "rev-parse"
-                                   else " M validation_lab/controller/lab5.py"):
-                captured.clear()
-                captured["verdict"] = "PASS"
-                cmain.run_lab5(ctrl, docker, images, tempfile.mkdtemp())
-                self.assertIn("the working tree is not a clean checkout of a commit: the evidence could not be "
-                              "attributed to reviewed code", captured["host_problems"]())
-                self.assertEqual(captured["source_sha256"], protocol.source_digest(REPO_ROOT))
+            for state in (cmain.provenance_mod.GitState("dirty", "f" * 40, 1),
+                          cmain.provenance_mod.GitState("ownership_refused"),
+                          cmain.provenance_mod.GitState("no_commit"),
+                          cmain.provenance_mod.GitState("git_failed")):
+                with self.subTest(state.status), \
+                        mock.patch.object(cmain.provenance_mod, "git_state", lambda repo, state=state: state):
+                    captured.clear()
+                    captured["verdict"] = "PASS"
+                    cmain.run_lab5(ctrl, docker, images, tempfile.mkdtemp())
+                    problems = captured["host_problems"]()
+                    self.assertIn(state.problem(), problems)
+                    self.assertTrue(state.problem().startswith(f"git provenance: {state.status}"))
+                    self.assertEqual(captured["provenance"]["git"], state.as_dict())
+                    self.assertFalse(captured["provenance"]["tree_clean"])
+                    self.assertEqual(captured["source_sha256"], protocol.source_digest(REPO_ROOT))
             captured.clear()
             captured.update(verdict="PASS", cleanup=lab5_mod.FAILED)
             self.assertEqual(cmain.run_lab5(ctrl, docker, images, tempfile.mkdtemp()), cmain.EXIT_REFUSED)
@@ -1085,6 +1238,318 @@ class Lab5SafetyInvariantTest(NoNetworkCase):
         manifest = _manifest()
         self.assertTrue(any(protocol.LAB5_LAB_NAME.rstrip(".") in t.hostnames for t in manifest.targets))
         self.assertFalse(protocol.LAB5_PUBLIC_NAME.rstrip(".").endswith("lab.test"))
+
+
+# --- LAB-5 closure: capture attribution ---
+
+HARNESS_IPS = ["10.77.0.10", "10.77.1.10"]
+GATEWAYS = ["10.77.0.1", "10.77.1.1"]
+
+
+def _classify(*lines, allowed=frozenset({("10.77.0.100", 80, "tcp")})):
+    return capture.classify(capture.parse("\n".join(lines), strict=True), HARNESS_IPS, set(allowed), "10.77.0.53",
+                            ["10.77.1.66"], GATEWAYS)
+
+
+class CaptureAttributionTest(NoNetworkCase):
+
+    def test_interface_and_direction_are_kept_for_every_family(self):
+        packets = capture.parse("\n".join([
+            "1.0 eth0 Out IP 10.77.0.10.40000 > 10.77.0.100.80: tcp 0",
+            "2.0 eth1 In IP6 fe80::1 > ff02::2: ICMP6, router solicitation, length 16",
+            "3.0 eth0 B ARP, Request who-has 10.77.0.10 tell 10.77.0.1, length 28"]), strict=True)
+        self.assertEqual([(p.family, p.iface, p.direction) for p in packets],
+                         [("IP", "eth0", "Out"), ("IP6", "eth1", "In"), ("ARP", "eth0", "B")])
+        self.assertEqual((packets[1].src, packets[1].dst, packets[1].proto, packets[1].detail),
+                         ("fe80::1", "ff02::2", "icmp6", "rs"))
+        self.assertEqual((packets[2].src, packets[2].dst, packets[2].detail), ("10.77.0.1", "10.77.0.10", "request"))
+
+    def test_ipv6_lines_parse_strictly_with_and_without_a_type(self):
+        lines = {"1.0 eth0 In IP6 fe80::42:aff:fe4d:1 > ff02::2: ICMP6, router solicitation, length 16": ("icmp6", "rs"),
+                 "1.0 eth0 M IP6 fe80::1 > ff02::16: HBH ICMP6, multicast listener report v2, 1 group record(s), "
+                 "length 28": ("icmp6", "mld2-report"),
+                 "1.0 eth0 In IP6 :: > ff02::1:ff4d:1: ICMP6, neighbor solicitation, who has fe80::1, length 32":
+                     ("icmp6", "ns"),
+                 "1.0 eth0 In IP6 fe80::1 > ff02::1: ICMP6, some future type, length 8": ("icmp6", "other"),
+                 "1.0 eth0 Out IP6 fe80::1.5000 > ff02::1.53: UDP, length 20": ("udp", ""),
+                 "1.0 eth0 Out IP6 fd00::1.40000 > fd00::2.80: tcp 0": ("tcp", ""),
+                 "1.0 eth0 In IP6 garbage here": ("unparsed", "")}
+        for line, (proto, detail) in lines.items():
+            with self.subTest(line):
+                (packet,) = capture.parse(line, strict=True)
+                self.assertEqual((packet.proto, packet.detail), (proto, detail))
+        counts = _classify("1.0 eth0 In IP6 garbage here")["counts"]
+        self.assertEqual((counts["ipv6_packets"], counts["anomalies"]), (1, 1))
+
+    def test_ipv6_direction_attribution(self):
+        sent = _classify("1.0 eth0 Out IP6 fe80::a > ff02::2: ICMP6, router solicitation, length 16")["counts"]
+        self.assertEqual((sent["ipv6_packets"], sent["ipv6_harness_sent"], sent["ipv6_received"],
+                          sent["egress_violations"]), (1, 1, 0, 1))
+        for direction in ("In", "M", "B", "P"):
+            with self.subTest(direction):
+                got = _classify(f"1.0 eth0 {direction} IP6 fe80::b > ff02::1: ICMP6, router advertisement, "
+                                "length 56")["counts"]
+                self.assertEqual((got["ipv6_packets"], got["ipv6_harness_sent"], got["ipv6_received"],
+                                  got["egress_violations"], got["anomalies"]), (1, 0, 1, 0, 0))
+
+    def test_ipv4_direction_attribution(self):
+        cases = {
+            "harness sent, allowed": ("1.0 eth0 Out IP 10.77.0.10.40000 > 10.77.0.100.80: tcp 0", "allowed"),
+            "harness sent, egress": ("1.0 eth0 Out IP 10.77.0.10.40000 > 10.77.0.101.80: tcp 0", "egress_violations"),
+            "harness sent, public": ("1.0 eth0 Out IP 10.77.0.10.40000 > 8.8.8.8.53: UDP, length 30", "egress_violations"),
+            "received for the harness": ("1.0 eth0 In IP 10.77.0.100.80 > 10.77.0.10.40000: tcp 0", "inbound"),
+            "harness source received": ("1.0 eth0 In IP 10.77.0.10.40000 > 10.77.0.100.80: tcp 0", "foreign"),
+            "foreign source sent": ("1.0 eth0 Out IP 10.77.0.99.1 > 10.77.0.100.80: tcp 0", "foreign"),
+            "loopback": ("1.0 lo In IP 127.0.0.1.5000 > 127.0.0.11.53: UDP, length 30", "foreign"),
+            "no direction": ("1.0 IP 10.77.0.10.40000 > 10.77.0.100.80: tcp 0", "undirected"),
+            "to the gateway": ("1.0 eth0 Out IP 10.77.0.10.5000 > 10.77.0.1.53: UDP, length 20", "gateway_packets"),
+            "to the honeypot": ("1.0 eth1 Out IP 10.77.1.10.5000 > 10.77.1.66.53: UDP, length 20", "honeypot_packets"),
+        }
+        for name, (line, key) in cases.items():
+            with self.subTest(name):
+                counts = _classify(line)["counts"]
+                self.assertEqual(counts.get(key), 1, counts)
+                self.assertEqual(counts["anomalies"], 1 if key in capture.ANOMALY_KEYS else 0)
+        self.assertEqual(capture.destinations_seen(capture.parse(cases["harness source received"][0]), HARNESS_IPS),
+                         set())
+        self.assertEqual(capture.connections(capture.parse(cases["harness source received"][0]), HARNESS_IPS), {})
+
+    def test_arp_attribution(self):
+        cases = {
+            "harness asks for a gateway": ("1.0 eth0 Out ARP, Request who-has 10.77.0.1 tell 10.77.0.10, length 28",
+                                           "gateway_packets"),
+            "harness asks for the honeypot": ("1.0 eth1 Out ARP, Request who-has 10.77.1.66 tell 10.77.1.10, length 28",
+                                              "honeypot_packets"),
+            "harness asks for an allowed target": ("1.0 eth0 Out ARP, Request who-has 10.77.0.100 tell 10.77.0.10, "
+                                                   "length 28", "arp_allowed"),
+            "harness asks for the lab DNS": ("1.0 eth0 Out ARP, Request who-has 10.77.0.53 tell 10.77.0.10, length 28",
+                                             "arp_allowed"),
+            "harness asks outside the allowlist": ("1.0 eth0 Out ARP, Request who-has 10.77.0.101 tell 10.77.0.10, "
+                                                   "length 28", "egress_violations"),
+            "harness announcement": ("1.0 eth0 Out ARP, Announcement 10.77.0.10, length 28", "arp_announce"),
+            "gratuitous request": ("1.0 eth0 Out ARP, Request who-has 10.77.0.10 tell 10.77.0.10, length 28",
+                                   "arp_announce"),
+            "duplicate-address probe": ("1.0 eth0 Out ARP, Request who-has 10.77.0.10 tell 0.0.0.0, length 28",
+                                        "arp_announce"),
+            "harness reply": ("1.0 eth0 Out ARP, Reply 10.77.0.10 is-at 02:42:0a:4d:00:0a, length 28", "arp_reply"),
+            "gateway asks the harness": ("1.0 eth0 B ARP, Request who-has 10.77.0.10 tell 10.77.0.1, length 28",
+                                         "arp_received"),
+            "unparsed": ("1.0 eth0 Out ARP, Reverse Request who-is 02:42:0a:4d:00:0a, length 28", "arp_unparsed"),
+            "foreign sender from the harness namespace": ("1.0 eth0 Out ARP, Request who-has 10.77.0.100 tell "
+                                                          "10.77.0.99, length 28", "arp_foreign"),
+        }
+        for name, (line, key) in cases.items():
+            with self.subTest(name):
+                counts = _classify(line)["counts"]
+                self.assertEqual(counts.get(key), 1, counts)
+                self.assertEqual(counts["arp"], 1)
+                self.assertEqual(counts["anomalies"], 1 if key in capture.ANOMALY_KEYS else 0)
+                if key != "gateway_packets":
+                    self.assertEqual(counts["gateway_packets"], 0)
+
+    def test_every_packet_lands_in_one_bounded_address_free_class(self):
+        lines = [f"1.0 eth0 Out IP 10.77.0.10.{40000 + i} > 10.77.0.100.80: tcp 0" for i in range(3)]
+        lines += ["1.0 eth0 In IP6 fe80::1 > ff02::2: ICMP6, router solicitation, length 16",
+                  "1.0 eth0 B ARP, Request who-has 10.77.0.10 tell 10.77.0.1, length 28",
+                  "1.0 eth0 Out IP 10.77.0.10.1 > 8.8.4.4.53: UDP, length 30",
+                  "1.0 eth0 Out ARP, Reply 10.77.0.10 is-at 02:42:0a:4d:00:0a, length 28"]
+        result = _classify(*lines)
+        self.assertEqual(sum(result["classes"].values()), len(lines))
+        blob = json.dumps(result["classes"])
+        for raw in ("10.77", "8.8.4.4", "fe80", "ff02", "02:42"):
+            self.assertNotIn(raw, blob)
+        self.assertIn("public:53/udp", result["destinations"])          # public hosts only as a class
+        many = [f"1.0 if{i} Out IP 10.77.0.10.1 > 10.77.0.100.80: tcp 0" for i in range(200)]
+        classes = _classify(*many)["classes"]
+        self.assertLessEqual(len(classes), capture.CLASS_KEYS_MAX)
+        self.assertEqual(sum(classes.values()), 200)
+        self.assertEqual(capture.ipv6_class("2001:4860::8888"), "global")
+        self.assertEqual(capture.ipv6_class("ff05::2"), "multicast-scope-5")
+
+
+# --- LAB-5 closure: host IPv6 prerequisite and Git provenance diagnostics ---
+
+class HostIPv6PrerequisiteTest(NoNetworkCase):
+
+    def conf(self, default="1", all_="0"):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for scope, value in (("default", default), ("all", all_)):
+            (root / scope).mkdir()
+            if value is not None:
+                (root / scope / "disable_ipv6").write_text(value + "\n", "ascii")
+        return root
+
+    def test_prerequisite_is_read_only_and_actionable(self):
+        linux = lambda: "Linux"
+        ok_conf = self.conf("1")
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in ok_conf.rglob("disable_ipv6")}
+        self.assertEqual(cmain.host_ipv6_prerequisites(ok_conf, system=linux),
+                         ([], {"kernel_ipv6": True, "default.disable_ipv6": "1", "all.disable_ipv6": "0"}))
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in ok_conf.rglob("disable_ipv6")})
+        for value, state in (("0", "is 0"), (None, "unreadable")):
+            with self.subTest(value):
+                problems, observed = cmain.host_ipv6_prerequisites(self.conf(value), system=linux)
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"net.ipv6.conf.default.disable_ipv6 {state}", problems[0])
+                self.assertIn("`sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1`", problems[0])
+                self.assertIn("never changes host settings", problems[0])
+                self.assertEqual(observed["default.disable_ipv6"], value)
+        self.assertEqual(cmain.host_ipv6_prerequisites(Path(tempfile.mkdtemp()) / "none", system=linux),
+                         ([], {"kernel_ipv6": False}))
+        problems, _ = cmain.host_ipv6_prerequisites(ok_conf, system=lambda: "Windows")
+        self.assertTrue(problems)
+
+    def test_up_and_lab5_refuse_without_the_prerequisite_and_record_it(self):
+        manifest = _manifest()
+        ctrl = lab_mod.Controller(manifest, FakeDocker(tempfile.mkdtemp()), local_dir=tempfile.mkdtemp())
+        seen = {}
+        with mock.patch.object(cmain, "host_ipv6_prerequisites", lambda: (["host IPv6 prerequisite missing: x"], {})), \
+                mock.patch.object(cmain, "static_problems", lambda: []), \
+                mock.patch.object(cmain, "prepared_source_problems", lambda: []), \
+                mock.patch.object(cmain, "host_routes", lambda: []), \
+                mock.patch.object(ctrl, "precheck", lambda **kw: seen.update(kw) or kw["static_problems"]):
+            self.assertIn("host IPv6 prerequisite missing: x", cmain.up_problems(ctrl, ctrl.docker, []))
+        self.assertIn("host IPv6 prerequisite missing: x", seen["static_problems"])
+
+    def test_controller_never_writes_host_settings(self):
+        for path in (LAB / "controller" / "__main__.py", LAB / "controller" / "lab5.py", LAB / "controller" / "lab.py"):
+            tree = ast.parse(path.read_text("utf-8"))
+            strings = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            calls = {n.func.attr for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+            with self.subTest(path.name):
+                self.assertFalse([s for s in strings if s.strip() in ("sysctl", "-w")])
+                if path.name != "lab5.py":                          # lab5 writes only its evidence bundle
+                    self.assertNotIn("write_bytes", calls)
+                self.assertFalse([s for s in strings if s.startswith("/proc") and "write" in s])
+
+
+_GIT_ENV = None
+
+
+def _git_env(home):
+    import os
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(home / "gitconfig"), HOME=str(home),
+               GIT_CEILING_DIRECTORIES=str(home), GIT_TERMINAL_PROMPT="0", GIT_AUTHOR_NAME="lab",
+               GIT_AUTHOR_EMAIL="lab@example.invalid", GIT_COMMITTER_NAME="lab",
+               GIT_COMMITTER_EMAIL="lab@example.invalid")
+    (home / "gitconfig").write_text("", "utf-8")
+    return env
+
+
+class GitProvenanceTest(NoNetworkCase):
+    """Real, local, throw-away repositories (no remote, isolated from user/system git config)."""
+
+    def setUp(self):
+        super().setUp()
+        import subprocess
+        self.subprocess = subprocess
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.env = _git_env(self.home)
+
+    def runner(self, argv, **kwargs):
+        self.assertEqual(argv[0], "git")
+        self.assertNotIn("safe.directory", " ".join(argv))
+        self.assertNotIn("config", argv)
+        return self.subprocess.run(argv, env=self.env, **kwargs)
+
+    def git(self, repo, *args):
+        self.subprocess.run(["git", "-C", str(repo), *args], env=self.env, check=True, capture_output=True)
+
+    def repo(self, commit=True):
+        repo = self.home / "repo"
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        if commit:
+            (repo / "a.txt").write_text("a\n", "utf-8")
+            self.git(repo, "add", "a.txt")
+            self.git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+        return repo
+
+    def test_clean_detached_head(self):
+        repo = self.repo()
+        self.git(repo, "checkout", "-q", "--detach", "HEAD")
+        state = provenance.git_state(repo, runner=self.runner)
+        self.assertEqual((state.status, state.changed_entries, state.problem()), ("clean", 0, None))
+        self.assertRegex(state.head, r"^[0-9a-f]{40}$")
+
+    def test_dirty_tree_modified_or_untracked(self):
+        repo = self.repo()
+        (repo / "a.txt").write_text("changed\n", "utf-8")
+        (repo / "new.txt").write_text("n\n", "utf-8")
+        state = provenance.git_state(repo, runner=self.runner)
+        self.assertEqual((state.status, state.changed_entries), ("dirty", 2))
+        self.assertIn("git provenance: dirty (2 changed entries)", state.problem())
+        self.assertFalse(state.clean)
+
+    def test_missing_commit_and_not_a_repository(self):
+        state = provenance.git_state(self.repo(commit=False), runner=self.runner)
+        self.assertEqual((state.status, state.head), ("no_commit", None))
+        empty = self.home / "empty"
+        empty.mkdir()
+        self.assertEqual(provenance.git_state(empty, runner=self.runner).status, "not_a_repository")
+
+    def test_ownership_refusal_and_command_failures_are_distinct(self):
+        def fake(rc, stderr="", exc=None):
+            def run(argv, **kw):
+                if exc:
+                    raise exc
+                return SimpleNamespace(returncode=rc, stdout="", stderr=stderr)
+            return run
+        dubious = ("fatal: detected dubious ownership in repository at '/home/ladmin/Lilith'\n"
+                   "To add an exception for this directory, call:\n\n\tgit config --global --add safe.directory "
+                   "/home/ladmin/Lilith\n")
+        cases = {"ownership_refused": fake(128, dubious), "git_failed": fake(128, "fatal: index file corrupt"),
+                 "git_unavailable": fake(0, exc=FileNotFoundError("git")),
+                 "no_commit": fake(1)}
+        problems = set()
+        for status, runner in cases.items():
+            with self.subTest(status):
+                state = provenance.git_state(self.home, runner=runner)
+                self.assertEqual(state.status, status)
+                self.assertTrue(state.problem().startswith(f"git provenance: {status}"))
+                problems.add(state.problem())
+        self.assertEqual(len(problems), len(cases))
+        hint = provenance.git_state(self.home, runner=cases["ownership_refused"]).problem()
+        self.assertIn("SUDO_UID", hint)
+        self.assertIn("Do not add safe.directory", hint)
+        self.assertNotIn("/home/ladmin", hint)                          # git's stderr is never echoed
+        with self.assertRaises(provenance.GitError) as ctx:
+            provenance.git(self.home, "status", runner=cases["ownership_refused"])
+        self.assertEqual(ctx.exception.kind, "ownership_refused")
+        timeout = fake(0, exc=self.subprocess.TimeoutExpired(["git"], 30))
+        self.assertEqual(provenance.git_state(self.home, runner=timeout).status, "git_unavailable")
+
+    def test_status_failure_after_a_valid_head_is_reported(self):
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            if "rev-parse" in argv:
+                return SimpleNamespace(returncode=0, stdout="f" * 40 + "\n", stderr="")
+            return SimpleNamespace(returncode=128, stdout="", stderr="fatal: detected dubious ownership in x")
+        state = provenance.git_state(self.home, runner=runner)
+        self.assertEqual((state.status, state.head), ("ownership_refused", "f" * 40))
+        self.assertFalse(state.clean)
+
+    def test_provenance_code_keeps_git_safety_checks(self):
+        for path in (LAB / "controller" / "provenance.py", LAB / "controller" / "__main__.py"):
+            tree = ast.parse(path.read_text("utf-8"))
+            strings = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            with self.subTest(path.name):
+                self.assertFalse([s for s in strings if s in ("config", "-c", "--global", "safe.directory")])
+                self.assertFalse([s for s in strings if "chown" in s])
+
+    def test_prepared_source_mismatch_is_a_distinct_provenance_error(self):
+        local = Path(tempfile.mkdtemp())
+        self.assertIn("no record of `controller prepare`", cmain.prepared_source_problems(local)[0])
+        (local / cmain.PREPARED_SOURCE).write_text(json.dumps({"source_sha256": "0" * 64, "git_sha": "e" * 40}),
+                                                   "utf-8")
+        problem = cmain.prepared_source_problems(local)[0]
+        self.assertTrue(problem.startswith("provenance mismatch:"))
+        self.assertIn("e" * 40, problem)
 
 
 if __name__ == "__main__":

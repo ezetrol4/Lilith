@@ -460,12 +460,35 @@ class FakeDocker:
     the real allowlist (`docker.validate_argv`), so the fake cannot hide a refused command (the
     LAB-4 `compose exec` lesson). `ctl ready` answers ready with a new process identity after every
     recreation, unless `ready_script[service]` scripts the answers (strings, or exceptions to raise).
-    `capture_error` makes the capture reader fail like a non-zero tcpdump exit."""
+    `capture_error` makes the capture reader fail like a non-zero tcpdump exit. tcpdump's counters
+    (fixed SIGUSR1 + fixed log read) report the scripted capture's packet lines as written and
+    received; `stats_missing` / `kernel_drops` / `if_drops` / `flush_lag` / `extra_captured` break
+    them one at a time."""
 
     def __init__(self, root):
         self.root, self.calls, self.capture, self.syn = Path(root), [], "", ""
         self.generation, self.ready_script, self.exec_timeouts = {}, {}, []
         self.capture_error, self.capture_argvs = None, []
+        self.stats_lines, self.stats_missing, self.kernel_drops, self.if_drops = [], False, 0, 0
+        self.flush_lag, self.extra_captured, self.signals = False, 0, 0
+
+    def captured_records(self) -> int:
+        return len(capture.parse(self.capture))
+
+    def signal_capture(self):
+        docker_mod.validate_argv(docker_mod.capture_signal_argv())
+        self.signals += 1
+        if self.stats_missing:
+            return
+        written = self.captured_records() + self.extra_captured
+        received = written + (1 if self.flush_lag else 0) + self.kernel_drops
+        line = (f"tcpdump: {written} packets captured, {received} packets received by filter, "
+                f"{self.kernel_drops} packets dropped by kernel")
+        self.stats_lines.append(line + (f", {self.if_drops} packets dropped by interface" if self.if_drops else ""))
+
+    def capture_log(self):
+        docker_mod.validate_argv(docker_mod.capture_log_argv())
+        return "tcpdump: listening on any, link-type LINUX_SLL2\n" + "\n".join(self.stats_lines) + "\n"
 
     def dir(self, service):
         path = self.root / service
