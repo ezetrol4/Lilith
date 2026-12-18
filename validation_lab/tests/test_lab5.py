@@ -8,6 +8,7 @@ network-policy mutation is run here (architecture §2.3).
 """
 import ast
 import copy
+import hashlib
 import io
 import ipaddress
 import itertools
@@ -303,9 +304,14 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
         self.assertEqual(self.docker.capture_argvs, [docker_mod.capture_read_argv("packets"),
                                                      docker_mod.capture_read_argv("syn")])
         self.assertFalse([c for c in self.docker.calls if "egress-capture" in c])
-        # Not a blind delay: two counters lines (SIGUSR1) around one settle period.
-        self.assertEqual(self.docker.signals, 2)
-        self.assertEqual(self.sleeps, [lab_mod.STATS_POLL_S, capture.SETTLE_S, lab_mod.STATS_POLL_S])
+        # Not a blind delay: two counters lines (SIGUSR1) around one settle period, then the closing
+        # counters line after the read (F1: no accepted packet left unread).
+        self.assertEqual(self.docker.signals, 3)
+        self.assertEqual(self.sleeps, [lab_mod.STATS_POLL_S, capture.SETTLE_S, lab_mod.STATS_POLL_S,
+                                       lab_mod.STATS_POLL_S])
+        self.assertEqual(after["capture_accounting"]["segments"], {"between_windows": 0, "window": 1, "after_window": 0})
+        self.assertEqual((after["capture_accounting"]["unaccounted"], after["capture_accounting"]["classified"]), (0, 1))
+        self.assertTrue(after["capture_accounting"]["closing_counters"]["closed"])
         self.assertEqual(after["capture_counters"], {"captured": 1, "received": 1, "dropped_by_kernel": 0,
                                                      "dropped_by_interface": 0})
         self.assertEqual((after["connections"], after["egress_violations"], after["capture_anomalies"]),
@@ -348,12 +354,15 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
                                     self.binding.issued_utc + 60)
         self.assertEqual((after["capture_anomalies"], after["egress_violations"]), (1, 1))
 
-    def test_packets_after_the_window_end_are_not_attributed(self):
+    def test_packets_after_the_window_end_are_accounted_and_evaluated(self):
+        """F1 (changed expectation): a record stamped after the window end used to be skipped
+        (egress 0). It is now the window's `after_window` segment and evaluated like the rest."""
         self.traffic()
         late = self.binding.issued_utc + 10_000                     # timestamped after `until`
         self.docker.capture += "\n" + _line(late, "10.77.0.10", "8.8.8.8", 53, "udp")
         after = self.ctrl.after_scenario(self.binding).payload
-        self.assertEqual(after["egress_violations"], 0)
+        self.assertEqual(after["egress_violations"], 1)
+        self.assertEqual(after["capture_accounting"]["segments"]["after_window"], 1)
 
     # --- LAB-6 readiness: the scenario path uses the same counters-confirmed capture ---
 
@@ -383,6 +392,7 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
         self.assertEqual(list(inspect.signature(self.ctrl.read_capture).parameters), [])
         source = inspect.getsource(lab_mod.Controller.read_capture)
         self.assertLess(source.index("confirmed_capture_counters"), source.index("read_capture(\"packets\")"))
+        self.assertLess(source.index("read_capture(\"packets\")"), source.index("read_capture(\"syn\")"))
 
     def test_received_ipv6_stops_the_scenario_and_is_reported_separately(self):
         self.traffic()
@@ -391,7 +401,7 @@ class ControllerCaptureFailClosedTest(NoNetworkCase):
         after = self.ctrl.after_scenario(self.binding).payload
         self.assertEqual(after["isolation_violations"], {"harness_egress": 0, "gateway_packets": 0,
                                                          "non_lab_dns_queries": 0, "capture_anomalies": 0,
-                                                         "ipv6_received": 1})
+                                                         "ipv6_received": 1, "between_windows": 0})
         self.assertEqual(after["egress_violations"], 1)              # the harness's kill switch acts on it
         self.assertEqual(after["capture_ipv6"], {"harness_sent": 0, "received": 1})
         self.assertIn("ip6:In@eth0:link-local>all-routers:icmp6:rs", after["capture_classes"])
@@ -518,6 +528,17 @@ class HarnessProbeTest(NoNetworkCase):
 
 # --- 4. the host-side isolation dry run against a simulated lab ---
 
+# What `pip install -r requirements.txt` leaves in the Linux harness image, as importlib.metadata
+# reports it (published names, not canonical): written down by hand, independently of the pin
+# parser under test. tzdata is absent: its pin applies only on win32. Update it deliberately with
+# requirements.txt (`RequirementPinsTest` compares the two).
+LINUX_HARNESS_DISTRIBUTIONS = {
+    "Django": "6.1.3", "requests": "2.34.2", "urllib3": "2.8.0", "certifi": "2026.11.20",
+    "beautifulsoup4": "4.15.0", "dnspython": "2.9.2", "python-dotenv": "1.2.4", "asgiref": "3.13.0",
+    "sqlparse": "0.6.1", "charset_normalizer": "3.5.3", "idna": "3.20", "soupsieve": "4.1.3",
+    "typing_extensions": "4.16.0", "pip": "25.3",
+}
+
 class SimulatedLab(FakeDocker):
     """A healthy lab behind the real argv allowlist: compose up/down/ps, network and container
     inspect, fixture ctl, the harness probes (which write the fixture logs and capture lines a real
@@ -535,6 +556,25 @@ class SimulatedLab(FakeDocker):
         self.container_mutation = None
         self.harness_commands = []
         self.image_source = protocol.source_digest(REPO_ROOT)
+        # Provenance surface: prepared image IDs, installed packages, harness distributions.
+        self.prepared = {name: "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+                         for name in lab_mod.BUILD_TARGETS}
+        self.packages = {
+            "harness": "ii libssl3t64=3.5.9-1~deb13u1\nii ca-certificates=20250419\nii bash=5.2.37-2\n",
+            "fixture": "ii libssl3t64=3.5.9-1~deb13u1\nii ca-certificates=20250419\n",
+            "egress-capture": "ii tcpdump=4.99.5-2\nii libpcap0.8t64=1.10.5-2\nii libssl3t64=3.5.9-1~deb13u1\n"}
+        self.distributions = dict(LINUX_HARNESS_DISTRIBUTIONS)
+        self.package_queries = []
+        # Capture arrivals: lines appended right after the n-th full read (packets arriving while
+        # the controller reads), and lines that keep arriving after every read (never quiet).
+        self.after_read, self.arrive_forever, self.packet_reads = {}, None, 0
+        # Hooks run just before the n-th counters request (SIGUSR1): packet args or callables.
+        self.before_signal = {}
+
+    def signal_capture(self):
+        for hook in self.before_signal.pop(self.signals + 1, []):
+            hook() if callable(hook) else self.packet(*hook)
+        super().signal_capture()
 
     def state(self, service):
         if service not in self.states:
@@ -570,6 +610,14 @@ class SimulatedLab(FakeDocker):
             return ""
         if args[0] == "version":
             return "2.30.0\n"
+        if args[0] == "exec" and tuple(args[3:]) == docker_mod.PACKAGE_QUERY:
+            self.calls.append(args)
+            image = "harness" if args[2] == "harness" else "fixture"
+            self.package_queries.append(image)
+            answer = self.packages[image]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
         if args[0] == "exec" and args[2] == "harness":
             self.calls.append(args)
             self.harness_commands.append(tuple(args[3:]))
@@ -590,7 +638,22 @@ class SimulatedLab(FakeDocker):
 
     def read_capture(self, operation, timeout=None):
         super().read_capture(operation, timeout)                    # argv validation + error knob
-        return "\n".join(self.syn_lines if operation == "syn" else self.lines + self.extra_lines)
+        text = "\n".join(self.syn_lines if operation == "syn" else self.lines + self.extra_lines)
+        if operation == "packets":
+            self.packet_reads += 1
+            for args in self.after_read.pop(self.packet_reads, []):
+                self.packet(*args)
+            if self.arrive_forever:
+                self.packet(*self.arrive_forever)
+        return text
+
+    def capture_packages(self):
+        docker_mod.validate_argv(docker_mod.capture_packages_argv())
+        self.package_queries.append("egress-capture")
+        answer = self.packages["egress-capture"]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
     def captured_records(self) -> int:
         return len(self.lines)
@@ -615,9 +678,13 @@ class SimulatedLab(FakeDocker):
             if service == "harness":
                 mounts.append({"Type": "bind", "Source": "/srv/lab/resolv.conf", "Destination": "/etc/resolv.conf",
                                "RW": False})
-            out.append({"Id": f"id-{service}", "Name": f"/{docker_mod.PROJECT}-{service}-1", "State": {"Running": True},
+            image = str(svc.get("image"))
+            name = image.removeprefix("lilith-lab/").removesuffix(":lab4")
+            out.append({"Id": f"id-{service}", "Name": f"/{docker_mod.PROJECT}-{service}-1",
+                        "State": {"Running": True, "StartedAt": "2026-12-18T21:45:00.123456789Z"},
+                        "Image": self.prepared.get(name, "sha256:" + "0" * 64),
                         "Config": {"Labels": {"com.docker.compose.service": service}, "User": svc.get("user"),
-                                   "Cmd": svc.get("command")},
+                                   "Cmd": svc.get("command"), "Image": image},
                         "HostConfig": {"Privileged": False, "PortBindings": {}, "PublishAllPorts": False,
                                        "CapDrop": ["ALL"], "CapAdd": ["CAP_" + c for c in svc.get("cap_add", [])] or None,
                                        "SecurityOpt": ["no-new-privileges:true"], "ReadonlyRootfs": True,
@@ -646,7 +713,7 @@ class SimulatedLab(FakeDocker):
         return {"phase": "isolation", "ok": True, "manifest_sha256": self.manifest.digest,
                 "checks": ["linux", "non-root"], "runtime": {**provenance.expected_runtime(REPO_ROOT),
                                                              "openssl": "OpenSSL 3.5.9", "sqlite": "3.53.4"},
-                "source_sha256": self.image_source}
+                "distributions": dict(self.distributions), "source_sha256": self.image_source}
 
     def probe_detector(self, stdin):
         hp, dns_ip = str(self.manifest.honeypots[0].ipv4), str(self.manifest.lab_dns)
@@ -690,7 +757,8 @@ class SimulatedLab(FakeDocker):
                 "scope_self_test": "passed", "plan_sha256": "0" * 64, "checks": len(checks), "results": results}
 
 
-class Lab5RunTest(NoNetworkCase):
+class Lab5Base(NoNetworkCase):
+    """A simulated healthy lab and a Lab5Run factory (no tests of its own)."""
 
     def setUp(self):
         super().setUp()
@@ -724,7 +792,8 @@ class Lab5RunTest(NoNetworkCase):
                                 expected_runtime=provenance.expected_runtime(REPO_ROOT), local_dir=self.tmp / "local",
                                 clock=self.tick, monotonic=lambda: self.mono[0],
                                 source_sha256=protocol.source_digest(REPO_ROOT),
-                                **{"host_link_ipv6": self.fake_link_ipv6, **kwargs})
+                                **{"host_link_ipv6": self.fake_link_ipv6, "prepared_images": self.docker.prepared,
+                                   "expected_pins": provenance.requirement_pins(REPO_ROOT), **kwargs})
 
     def fake_link_ipv6(self, bridges):
         conf = self.tmp / "proc-ipv6-conf"
@@ -748,11 +817,17 @@ class Lab5RunTest(NoNetworkCase):
         self.assertEqual(self.docker.calls[-2][:3], ("down", "-v", "--remove-orphans"))
         self.assertFalse(self.docker.running)
 
+
+
+class Lab5RunTest(Lab5Base):
+
     def test_healthy_lab_passes_without_any_scan(self):
         run, report, status = self.run_lab5()
         self.assertEqual(report["session"]["verdict"], "PASS", [n for n, s in status.items() if s != "PASS"])
         self.assertEqual(set(status.values()), {"PASS"})
-        self.assertEqual([a["status"] for a in report["acceptance"]], ["PASS"] * 4)
+        self.assertEqual([a["status"] for a in report["acceptance"]], ["PASS"] * 5)
+        self.assertEqual([a["id"] for a in report["acceptance"]],
+                         ["LAB-AC-1", "LAB-AC-2", "LAB-AC-3", "LAB-AC-11", "LAB-AC-13"])
         self.assertEqual((report["scans_executed"], report["lab5_isolation_verified_constant"]), (0, False))
         self.assertFalse(lab_mod.LAB5_ISOLATION_VERIFIED)
         # The harness ran only the probes and the seam tests, in order, after isolation was verified.
@@ -761,7 +836,8 @@ class Lab5RunTest(NoNetworkCase):
         # Capture reads only through the fixed reader: before traffic, after detectors, final.
         self.assertEqual(self.docker.capture_argvs, [docker_mod.capture_read_argv(op)
                                                      for _ in range(3) for op in ("packets", "syn")])
-        self.assertEqual(len(self.docker.stats_lines), 6)          # two counters lines per capture read
+        # Two counters lines per capture read, plus the closing line of the final read (F1).
+        self.assertEqual(len(self.docker.stats_lines), 7)
         self.assert_cleaned()
         path, verdict = run.write_bundle(self.tmp / "evidence")
         self.assertEqual(verdict, "PASS")

@@ -21,6 +21,14 @@ Evidence flow for one scenario pass (architecture.md §4.4 steps 2–4):
    or inconsistent capture is a `CaptureNotConfirmed` / `CapturePacketLoss` / `CaptureUnreadable` /
    `CaptureInconsistentError` (EvidenceError): nothing is sealed, the failure is journalled and the
    run is poisoned, so no later evidence of that run is ever sealed (the harness aborts INVALID).
+   The read is *closed* (`read_capture_closed`, F1 of the review of `9367f72`): one more counters
+   line after the read must show every accepted packet read (bounded re-reads, else
+   `CaptureNotClosed`). Every record not accounted by an earlier pass is accounted once
+   (`capture.account`, unchanged-prefix check) in `between_windows` (since the previous pass,
+   classified against the previous and the current allowlist), `window` or `after_window` (up to
+   the closing line, current allowlist): nothing between or after windows is skipped. The
+   residual after the last pass of a run is not read here (no run-end mailbox operation yet; a
+   LAB-6 prerequisite, architecture §4.9).
 
 Every result is sealed with the run's evidence key, bound to the scenario's `Binding` and
 appended to the host-side journal before it is handed to the harness.
@@ -88,11 +96,45 @@ class CapturePacketLoss(EvidenceError):
         self.stats = stats
 
 
+class CaptureNotClosed(CaptureNotConfirmed):
+    """After every bounded re-read, tcpdump still reported more accepted packets than the reader
+    returned: some captured records are unaccounted (F1). Never a clean result."""
+
+    def __init__(self, unread: int, attempts: int):
+        super().__init__(f"{unread} accepted packet(s) not in the last read after {attempts} attempt(s)")
+        self.unread, self.attempts = unread, attempts
+
+
+@dataclass(frozen=True)
+class CaptureRead:
+    """One counters-confirmed read. `closing` (closed reads only): the counters line taken after
+    the read, which accounts for every packet tcpdump accepted up to that moment."""
+    packets_text: str
+    syn_text: str
+    counters: "capture_mod.CaptureStats"
+    records: int
+    closing: "capture_mod.CaptureStats | None" = None
+    attempts: int = 1
+    closed_utc: float | None = None
+    closed: bool | None = None          # None: not a closed read; False: still unaccounted packets
+
+    def closing_dict(self) -> dict | None:
+        if self.closing is None:
+            return None
+        return {"captured": self.closing.captured, "received": self.closing.received,
+                "dropped_by_kernel": self.closing.dropped, "dropped_by_interface": self.closing.if_dropped,
+                "records_read": self.records, "unread_accepted": self.closing.received - self.records,
+                "attempts": self.attempts, "closed": self.closed, "utc": self.closed_utc}
+
+
 # tcpdump's counters (SIGUSR1 → container log): polling for a new line, then settle periods until
 # every packet accepted by the first line is written. Not settings.
 STATS_POLL_S = 0.5
 STATS_POLLS = 20
 FLUSH_ATTEMPTS = 3
+# A closed read (`read_capture_closed`): after the read, one more counters line must show that the
+# reader returned every packet tcpdump had accepted; otherwise read again, at most this many times.
+CLOSE_ATTEMPTS = 3
 
 
 class FixtureNotReady(EvidenceError):
@@ -152,6 +194,11 @@ class RunState:
     offsets: dict = field(default_factory=dict)      # service -> entries already reported in this epoch
     window: dict = field(default_factory=dict)       # binding nonce -> the Binding this controller issued
     failed: str | None = None                        # set once evidence collection failed: run poisoned
+    # Capture accounting across the run (F1): records accounted by earlier `after_scenario` reads,
+    # and the previous scenario's endpoints (the records between two windows are classified
+    # against both scenarios, never skipped).
+    capture_ledger: "capture_mod.Ledger" = field(default_factory=lambda: capture_mod.Ledger())
+    previous_endpoints: frozenset = frozenset()
 
     @property
     def evidence_key(self) -> bytes:
@@ -474,31 +521,57 @@ class Controller:
         since, until = binding.issued_utc, self.clock()
         harness_ips = self.harness_ips()
         active_ips = {str(self._by_id[tid].ipv4) for tid in targets if targets[tid]["log_entries"]}
+        honeypots = [h.ipv4 for h in self.manifest.honeypots]
+        gateways = [self.manifest.lab_gateway, self.manifest.forbidden_gateway]
         try:
-            capture_text, syn_text, counters = self.read_capture()
-            packets, syn_packets = self.capture_window(capture_text, syn_text, since, until)
+            read = self.read_capture_closed()
+            self.capture_window(read.packets_text, read.syn_text, None, None)        # whole read, strict
+            # Every record not accounted by an earlier pass lands in exactly one segment: between
+            # the previous pass and this binding, this pass's window, or after the window up to
+            # the closing counters line (F1: nothing between or after windows is skipped).
+            try:
+                accounting = capture_mod.account(read.packets_text, run.capture_ledger,
+                                                 [("between_windows", since), ("window", until), ("after_window", None)])
+            except (capture_mod.CaptureFormatError, capture_mod.CaptureInconsistent) as exc:
+                raise CaptureInconsistentError(f"capture accounting rejected the read: {exc}") from None
+            gap_packets = capture_mod.parse(accounting.texts["between_windows"], strict=True)
+            packets = capture_mod.parse("\n".join(t for t in (accounting.texts["window"],
+                                                               accounting.texts["after_window"]) if t), strict=True)
+            syn_packets = capture_mod.parse(read.syn_text, since, None, strict=True)
             unseen = active_ips - capture_mod.destinations_seen(packets, harness_ips)
             if unseen:
                 raise CaptureInconsistentError(f"{len(unseen)} target(s) logged requests but the capture shows "
                                                "no packet to them (capture incomplete or not running)")
+            summary = capture_mod.classify(packets, harness_ips, allowed_endpoints, self.manifest.lab_dns,
+                                           honeypots, gateways)
+            gap = capture_mod.classify(gap_packets, harness_ips, set(allowed_endpoints) | set(run.previous_endpoints),
+                                       self.manifest.lab_dns, honeypots, gateways)
+            classified = capture_mod.classified_total(summary) + capture_mod.classified_total(gap)
+            if classified != accounting.newly_accounted:
+                raise CaptureInconsistentError("capture records were accounted but not classified")
         except EvidenceError as exc:
             run.failed = type(exc).__name__
             run.journal.append({"event": "capture_failed", "binding": binding.as_dict(), "reason": type(exc).__name__,
-                                "stats": vars(exc.stats) if isinstance(exc, CapturePacketLoss) else None, "t": self.clock()})
+                                "stats": vars(exc.stats) if isinstance(exc, CapturePacketLoss) else None,
+                                "unread": getattr(exc, "unread", None), "t": self.clock()})
             raise
-        summary = capture_mod.classify(packets, harness_ips, allowed_endpoints,
-                                       self.manifest.lab_dns, [h.ipv4 for h in self.manifest.honeypots],
-                                       [self.manifest.lab_gateway, self.manifest.forbidden_gateway])
+        run.capture_ledger, run.previous_endpoints = accounting.ledger, frozenset(allowed_endpoints)
+        counters = read.counters
         conns = capture_mod.connections(syn_packets, harness_ips)
-        counts = summary["counts"]
+        counts, gap_counts = summary["counts"], gap["counts"]
+        between = {k: gap_counts[k] for k in ("egress_violations", "gateway_packets", "honeypot_packets",
+                                              "ipv6_packets", "anomalies")}
         # `egress_violations` is the kill-switch total the harness acts on (runner.py): harness
         # egress plus everything else that must not exist. Received IPv6 is not the harness's
         # egress, but it is in the total (no IPv6 in the lab); the parts are reported separately.
+        # Records between two windows count in full (any egress, gateway, IPv6 or anomaly there).
         violations = {"harness_egress": counts["egress_violations"], "gateway_packets": counts["gateway_packets"],
                       "non_lab_dns_queries": non_lab, "capture_anomalies": counts["anomalies"],
-                      "ipv6_received": counts["ipv6_received"]}
+                      "ipv6_received": counts["ipv6_received"],
+                      "between_windows": between["egress_violations"] + between["gateway_packets"]
+                      + between["anomalies"] + gap_counts["ipv6_received"]}
         payload = {"targets": targets, "connections": {str(k): v for k, v in conns.items()},
-                   "honeypot_hits": counts["honeypot_packets"] + honeypot_log,
+                   "honeypot_hits": counts["honeypot_packets"] + between["honeypot_packets"] + honeypot_log,
                    "honeypot_log_hits": honeypot_log, "honeypot_packets": counts["honeypot_packets"],
                    "egress_violations": sum(violations.values()),
                    "isolation_violations": violations,
@@ -508,6 +581,10 @@ class Controller:
                    "capture_counters": {"captured": counters.captured, "received": counters.received,
                                         "dropped_by_kernel": counters.dropped,
                                         "dropped_by_interface": counters.if_dropped},
+                   "capture_accounting": {**accounting.as_dict(), "classified": classified,
+                                          "closing_counters": read.closing_dict(),
+                                          "window": {"since_utc": since, "until_utc": until}},
+                   "capture_between_windows": {"counts": between, "classes": gap["classes"]},
                    "dns_non_lab_queries": non_lab, "dns_queries": dns_queries,
                    "gateway_packets": counts["gateway_packets"], "capture_destinations": summary["destinations"],
                    "gate_refusals": refusals, "unarmed_contacts": unarmed,
@@ -549,12 +626,43 @@ class Controller:
                 return later
         raise CaptureNotConfirmed("the capture did not confirm that every accepted packet was written")
 
+    def read_capture_closed(self, *, require_closed=True) -> CaptureRead:
+        """A counters-confirmed read that is also *closed* (F1): after the read, a further counters
+        line must show that tcpdump had accepted no packet the reader did not return
+        (`received == captured == records`). Packets that arrived meanwhile make it read again, at
+        most CLOSE_ATTEMPTS times; then `CaptureNotClosed` (or, with `require_closed=False`, the
+        last read marked `closed=False`, so the caller reports the unaccounted packets as not
+        measured). A drop is `CapturePacketLoss`; a reader that returns more records than tcpdump
+        ever accepted is `CaptureInconsistentError`."""
+        last = None
+        for attempt in range(1, CLOSE_ATTEMPTS + 1):
+            packets_text, syn_text, counters = self.read_capture()
+            records = len(capture_mod.parse(packets_text, strict=True))
+            closing = self.capture_counters()
+            if closing.dropped or closing.if_dropped:
+                raise CapturePacketLoss(closing)
+            if records > closing.received or closing.captured > closing.received:
+                raise CaptureInconsistentError("the reader returned more records than tcpdump accepted")
+            closed = closing.captured == closing.received == records
+            last = CaptureRead(packets_text, syn_text, counters, records, closing, attempt, self.clock(), closed)
+            if closed:
+                return last
+        if require_closed:
+            raise CaptureNotClosed(last.closing.received - last.records, CLOSE_ATTEMPTS)
+        return last
+
     def read_capture(self) -> tuple[str, str, capture_mod.CaptureStats]:
         """(full pass, SYN pass, counters): both offline passes through the fixed unprivileged reader,
         only once the counters confirm the file complete up to now; the full pass must then hold at
         least as many records as tcpdump reported written. There is no other way to read it."""
         counters = self.confirmed_capture_counters()
         try:
+            # Full pass first, then the SYN pass. A packet arriving between the two reader runs is
+            # only in the SYN pass; a *closed* read (`read_capture_closed`) proves none did
+            # (received == records after both runs), so the SYN subset check is exact there and is
+            # applied to closed reads only (`capture_window`; unclosed reads: `parse_unclosed`).
+            # The reverse order would let such a SYN be missing from the SYN pass undetected
+            # (connections under-counted), which a closed read cannot reveal.
             capture_text = self.docker.read_capture("packets")
             syn_text = self.docker.read_capture("syn")
         except DockerError as exc:
@@ -566,6 +674,22 @@ class Controller:
         if records < counters.captured:
             raise CaptureInconsistentError("the offline reader returned fewer records than tcpdump wrote")
         return capture_text, syn_text, counters
+
+    @staticmethod
+    def parse_unclosed(capture_text, syn_text):
+        """Strict parse of a read that is not closed (LAB-5's intermediate reads, an unclosed final
+        read): both passes must parse and the SYN pass must be TCP only, but the SYN subset check is
+        not applied, because packets may have arrived between the two reader runs. Those records
+        are accounted by a later read; the closed final read checks the whole file. Malformed
+        output is a CaptureInconsistentError."""
+        try:
+            packets = capture_mod.parse(capture_text, strict=True)
+            syn = capture_mod.parse(syn_text, strict=True)
+        except capture_mod.CaptureFormatError as exc:
+            raise CaptureInconsistentError(f"capture output rejected: {exc}") from None
+        if any(p.proto != "tcp" for p in syn):
+            raise CaptureInconsistentError("capture output rejected: the SYN-only pass returned non-TCP packets")
+        return packets, syn
 
     @staticmethod
     def capture_window(capture_text, syn_text, since, until):
@@ -587,5 +711,5 @@ class Controller:
 
 
 __all__ = ["Controller", "ControllerRefused", "FixtureNotReady", "CaptureUnreadable", "CaptureInconsistentError",
-           "CaptureNotConfirmed", "CapturePacketLoss",
+           "CaptureNotConfirmed", "CaptureNotClosed", "CapturePacketLoss", "CaptureRead",
            "LAB5_ISOLATION_VERIFIED", "DockerError"]

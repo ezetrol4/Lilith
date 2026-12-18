@@ -492,7 +492,7 @@ Both remain "empirical note" items: **neither T2 nor T3 was directly tested**, i
 - The masquerade option is set to `"false"` on both networks by the rendered compose file.
 - The fixture logs one entry per non-TLS conformance check (redirect checks do not follow).
 
-### 4.8 LAB-5 empirical runs of `5af4cc9` and the closure changes (offline; committed, not yet run on the VM)
+### 4.8 LAB-5 empirical runs of `5af4cc9` and the closure changes (committed `9367f72`; its VM runs are reviewed in §4.9)
 
 **Executions of `5af4cc9` on the Phase B VM (Ubuntu, kernel 6.8.0-155-generic, Docker Engine 29.10.2, Compose 5.8.1).** Runs A and B are operator reports (no bundle reviewed); runs 1 and 2 were verified from their bundles.
 
@@ -530,6 +530,104 @@ Both remain "empirical note" items: **neither T2 nor T3 was directly tested**, i
 2. **Host IPv6 prerequisite** (`controller/__main__.py`, `controller/lab5.py`). Read-only: `net.ipv6.conf.default.disable_ipv6` must be 1 (or IPv6 absent from the kernel); otherwise `up` and `lab5` refuse with an actionable message naming the operator command. `lab5` records the observed `default`/`all` values in provenance and, after `up`, checks `/proc/sys/net/ipv6/conf/<link>/disable_ipv6` = 1 for every lab bridge (`br-<network id[:12]>`) and every host veth (new check `host_lab_links_ipv6_disabled`, LAB-AC-1; at least one bridge per lab network and one veth required; non-Linux or unreadable → FAIL).
 3. **Capture completeness for scenario runs (LAB-6)** (`controller/lab.py`). `Controller.read_capture` is now the only capture read for both `after_scenario` and `lab5`: tcpdump's counters first (`confirmed_capture_counters`: a fresh counters line, then up to 3 settle periods until `captured ≥ first.received`; any kernel or interface drop → `CapturePacketLoss`; no counters or no confirmed flush → `CaptureNotConfirmed`), then the fixed unprivileged reader, then `records ≥ captured`. `after_scenario` lost its test-only capture-text injection parameters. Any of these failures (all `EvidenceError`s) seals nothing, journals `capture_failed` and poisons the run. The sealed `after` payload adds `capture_counters`, `capture_ipv6`, `capture_classes` and `isolation_violations` (harness egress, gateway, non-lab DNS, anomalies, received IPv6); `egress_violations` remains the harness's kill-switch total and now includes received IPv6. Scanner execution stays disabled.
 4. **Git provenance diagnostics** (`controller/provenance.py`). `git_state` distinguishes `clean`, `dirty` (with the number of changed entries), `no_commit`, `ownership_refused` ("dubious ownership"), `not_a_repository`, `git_unavailable` and `git_failed`; each has its own actionable message (the ownership hint explains `SUDO_UID` and says not to add `safe.directory`; git's own stderr, which contains paths, is not echoed). `lab5` records it in provenance (`git`); `prepare` warns and records the status. A missing prepare record and a prepare/source mismatch ("provenance mismatch", naming the prepared commit) are separate messages. No git configuration, ownership or safety check is changed; git calls are bounded (30 s).
+
+### 4.9 Independently reviewed LAB-5 runs of `9367f72` (historical evidence) and evidence-quality hardening (offline; uncommitted)
+
+**Historical validation evidence: `9367f72` on the Phase B VM.** The three bundles were reviewed read-only and independently (2026-12-19). They were extracted into isolated directories and nothing was executed; a stand-alone verifier, which imports nothing from the repository, recomputed every hash, the journal chain and the provenance. The bundles stay outside the repository in `D:\Lilith-Evidence` and are not modified or committed.
+
+| Run | Session | Archive SHA-256 | Verdict | Notes |
+|---|---|---|---|---|
+| 0 (negative control) | `lab5-20261218T210440Z-2e7fd1ba` | `ad63b5cf7d3736912b38d1d4f9aac9f4b05112ecab6edffe9e5076f76a4e9d4b` | FAIL at `host_prechecks` (1 PASS, 31 NOT_MEASURED) | The only problem was the host IPv6 prerequisite (`default.disable_ipv6 = 0`). Nothing was started (cleanup `started: false`). This is the negative control §4.8 asked for |
+| 1 | `lab5-20261218T214458Z-05b6f627` | `fab47a126425078f24f05185917eb3cfa0d2465289564525702ab84d7c1f5cc6` | **PASS** 33/33 | Prerequisite applied; host record `lab5-v2-run1-host.txt` (`0c82bf3c…9543`: `default=1`, `all=0`) |
+| 2 | `lab5-20261218T220244Z-fa37af08` | `a43b79edf2f6eee14e434be2656ff5cc8904d57a6e04d37f1349698d6314479b` | **PASS** 33/33 | Same host record (identical SHA-256); separate session, nonces and capture hashes |
+
+- **Integrity:** `SHA256SUMS` matches every file; the journal hash chains are intact (5, 51 and 51 records).
+- **Provenance:** all values were recomputed from `git archive 9367f72` and are equal: `source_sha256` `b483e457…3f4d`, compose `edcfd025…97a6`, `images.lock` `8bb0eeee…9ce8` (`python:3.15.2-slim@sha256:08a4c22c…be8e`), `requirements.txt` `a1baa11b…c2d6`, manifest `f0c24f35…e004`. `tree_clean` is true and `harness_image_current` holds.
+- **Runs 1 and 2:** 26 services ready; 125/125 conformance checks; detectors exact and reset verified; `scans_executed` 0; cleanup left 0 containers.
+- **Capture in runs 1 and 2:** reads 54/73/881 and 54/73/882, each `captured = received = records read` with 0 drops; final window egress / gateway / IPv6 / anomalies all 0.
+- **Decision:** the review recommended **APPROVE, scoped to infrastructure isolation** of `9367f72` on that VM configuration, and the user accepted it with its limitations. It says nothing about scanner detection accuracy. `LAB5_ISOLATION_VERIFIED` stays False until a separate reviewed change, which this hardening work does not make.
+
+**F1: capture accounting completeness (review finding).**
+- **What the bundles show:** the final read of run 1 held 881 records but the final classification covered 873; run 2 held 882 and classified 874.
+- **Cause (code of `9367f72`):** every LAB-5 read classified only `t ≤ until`, where `until` was the clock at the *start* of the read step. The reader runs about 5 s later, after the counters confirmation, so records stamped in between were read but never classified.
+  - Unclassified per read: 0, 4 and 8 in both runs.
+  - The detector read's 4-record tail was covered by the later final read; the final read's 8-record tail was covered by nothing.
+  - In LAB-6 `after_scenario` (refused today), records between two scenario windows (`t < binding.issued_utc`) were never classified either.
+- **Impact:** an egress, gateway, IPv6 or honeypot packet in those tails would not have failed the run. This is a gap in what the PASS claims. The 16 records are not evidence of a problem, and they are not assumed harmless: their content was never classified and cannot be from the sanitized bundles.
+
+**Resolution (offline; not yet run on the VM).**
+
+1. **Accounting** (`capture.account`, a `Ledger`).
+   - Each read must return the records of every earlier read as an unchanged prefix (count + SHA-256). A changed, vanished or reordered record is `CaptureInconsistent` → integrity FAIL (LAB-5) or a poisoned run (LAB-6).
+   - Every new record is assigned to exactly one named timestamp segment, and the last segment is open-ended, so no record falls outside a segment. Records stamped out of order are counted (`out_of_order`), not dropped.
+2. **Closed read** (`Controller.read_capture_closed`). After the reader runs, one more counters line must show `captured == received == records read`. Otherwise the read is repeated, at most `CLOSE_ATTEMPTS = 3` times.
+   - More records than tcpdump accepted → `CaptureInconsistentError`.
+   - A drop on the closing line → `CapturePacketLoss`.
+   - Missing counters → `CaptureNotConfirmed`.
+   - Still not closed → `CaptureNotClosed` (LAB-6), or in LAB-5 `capture_accounted` = NOT_MEASURED with `unread_accepted` visible → INCOMPLETE, never PASS.
+3. **LAB-5 segments:**
+   - `before_traffic`: the whole first read (no validation traffic is sent before it);
+   - `detector`: the new records of the detector read;
+   - `validation` (up to the final boundary) and `closing` (up to the closing counters line): the final read.
+   - **Every** record is classified by the same rules; the honeypot is allowed only in the detector window, whichever segment holds it.
+   - New check `capture_accounted` (LAB-AC-2): classified == records read == segment total == captured, and 0 unread accepted.
+   - `capture_complete` also covers the closing line.
+4. **LAB-6 segments** (`after_scenario`):
+   - `between_windows` (since the previous pass): classified against the previous and the current scenario allowlist (a late FIN of the previous target is not egress);
+   - `window` and `after_window`: the current allowlist.
+   - The payload carries `capture_accounting` (segments, classified, closing counters, window bounds) and `capture_between_windows`. Violations between windows count in `isolation_violations.between_windows` and in the kill-switch total `egress_violations`.
+5. **Reader order and the SYN subset check.** The full pass is read first, then the SYN pass (unchanged from `9367f72`). A packet arriving between the two reader runs is only in the SYN pass.
+   - A *closed* read proves that no packet arrived between the runs (`received == records` after both). So the SYN ⊆ full check is exact on closed reads, and it is applied only there: the final LAB-5 read and every LAB-6 read.
+   - LAB-5's intermediate reads are not closed. They are parsed strictly (`parse_unclosed`: both passes parse, SYN pass TCP only) without the subset check, so such an arrival is no spurious FAIL. The next read accounts it once, and the closed final read checks the subset over the whole file.
+   - A SYN-first order was tried and rejected in review. A SYN arriving between the runs would be missing from the SYN pass while the read still closed, so LAB-6 connections would be under-counted silently. Regression tests inject an arrival after the first reader run and fail under that order.
+6. **Measurement boundaries** (report `measurement`):
+   - the capture container's `State.StartedAt`;
+   - the first and last record timestamp;
+   - per read: phase, read time, segment bounds, segment counts, counters and closing counters;
+   - `measurement_end_utc` (the closing line), and cleanup start and end.
+
+**Remaining measurement limits (explicit).**
+- Packets after the closing counters line, until `down -v` removes the capture, are never read (`measurement.not_read_after_measurement_end`). That is a declared boundary, not a measurement.
+- For scenario runs, the residual after the **last** `after_scenario` of a run needs a run-end closing read. No mailbox operation exists for it yet, so it is a **LAB-6 design prerequisite**.
+- Segment assignment uses tcpdump's timestamps against controller clock bounds, which come from the same VM clock. Records stamped out of order are counted, and each is still classified.
+
+**Evidence provenance (offline; LAB-AC-11 for the dry run).** New check `provenance_recorded` and the report sections `runtime_provenance`, `provenance_sources` and `measurement`.
+
+- **Images**:
+  - `provenance.images.prepared` is the `controller prepare` record (Phase A, host-local `prepared.json`): a *prepare record*, compared now, never re-measured;
+  - `images.observed` is `docker image inspect` now (measured);
+  - `runtime_provenance.container_images` is each running container's `.Image` ID (measured).
+  - New check `running_images_prepared` (LAB-AC-1): every container runs exactly the prepared ID of its `lilith-lab/<name>:lab4` tag; otherwise the run stops before traffic.
+  - Base image source binding: the locked registry digest (`images.lock`) and `base_digests_match` (measured `RepoDigests`).
+  - Harness image source binding: `harness_image_source_sha256`, the in-image `/lab` digest equal to the tree.
+- **Debian packages**: the fixed `dpkg-query -W -f '${db:Status-Abbrev}${Package}=${Version}\n'` listing.
+  - It is read in the harness and in the fixture image (through the lab DNS container) via the generic exec allowlist, and in the capture via one new fixed argv (`capture_packages_argv`: `--user 65534:65534`, no other exec into the capture).
+  - Only installed `openssl`, `libssl*`, `tcpdump`, `libpcap*` and `ca-certificates` entries are kept; a malformed listing is rejected as a whole.
+  - Required: libssl in the harness and fixture images, tcpdump + libpcap in the capture.
+- **Harness Python distributions**: the `importlib.metadata` list, validated and bounded (≤ 256), against **every** `requirements.txt` pin that applies in the Linux harness image, by canonical name. A mismatched or missing pin → FAIL; an unpinned extra (e.g. `pip`) is listed.
+  - Environment markers are evaluated for the fixed target environment `{sys_platform: "linux"}` (`provenance.TARGET_ENVIRONMENT`), never for the host running the controller or the tests. So `tzdata==… ; sys_platform == "win32"` is not expected on the VM.
+  - Only `sys_platform ==` / `!=` is supported. Any other marker, a malformed or empty marker, a non-exact pin, an option, include or hash line, a duplicate, a missing file or an empty pin set makes the pins unavailable → `provenance_recorded` NOT_MEASURED (never PASS).
+  - The tests' simulated harness set is written down independently of the parser.
+- **Missing evidence** (package listing unreadable, distributions absent, no pins, no prepare record) leaves `provenance_recorded` NOT_MEASURED → INCOMPLETE. It never stops the isolation checks.
+- **`provenance_sources`** labels every field as `measured`, `measured_in_container` or `prepare_record`. It lists the **operator controls not measured**: hypervisor adapter configuration, snapshot restore and Phase A, who applied the IPv6 sysctl (its value is measured), and the bundle copy-out.
+- **Nothing sensitive:** no packet lines, environment, hostnames or secrets enter the report. Host identity stays system/release/machine.
+
+**Checks:** 36. LAB-AC-1 has 17 (adds `running_images_prepared`), AC-2 8 (adds `capture_accounted`), AC-3 1, AC-11 1 (`provenance_recorded`), AC-13 8, plus cleanup.
+
+**Limitations kept explicit (unchanged by this work):**
+- T2 (embedded DNS forwarding) and T3 (gateway) were **not directly tested**; the evidence for them is indirect.
+- The VM's network isolation is a hypervisor/operator control: recorded, not measurable from the bundle.
+- The capture sees only the harness network namespace, and its completeness rests on libpcap's counters.
+- The IPv6 and ARP summary grammar was exercised on the VM only for the packets that occurred: received link-local IPv6 in `5af4cc9` run B, ARP in every run. An unrecognised line is an anomaly → FAIL.
+- The PASS verdicts of `9367f72` are **not** transferred to this change, which alters checks and the source digest.
+
+**Revalidation needed.**
+1. Commit the change after review.
+2. Phase A: `controller prepare` again (the source digest changes), then a snapshot.
+3. Phase B: one negative control without the IPv6 prerequisite (expected FAIL `host_prechecks`).
+4. Two `controller lab5` runs with the prerequisite applied, expected PASS 36/36, with `capture_accounted` showing 0 unclassified and 0 unread and `provenance_recorded` PASS.
+5. Bundles copied off the VM and reviewed independently.
+6. Only then a separate reviewed change for `LAB5_ISOLATION_VERIFIED`.
 
 ---
 
@@ -928,7 +1026,7 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | **LAB-2** ✅ (`c63d231`) | L1 separation and seam tests in `Tarama/tests.py` (`ValidationLabSeparationTest`, 6). The test-only boundary of §2.2: `manifest.py` (network section), `isolation.py`, `process.py`, `scope.py`, `__main__ preflight`. L2 safety tests with mocked transport (41, then 52 after the §2.3 closure review: socket boundary, permanent blockers, containment tests). No production code change | 612 / 612 ×3 PASS; 52 / 52 harness tests ×3 PASS; existing SSRF tests untouched; real isolation **not** verified (LAB-5) |
 | **LAB-3** ✅ (`bebb5c6`) | Scenario / expected-results manifest schema (extends the LAB-2 network section), runner (`run`), classification, normalization, canary and report modules, with L2 tests (offline). §6.5 | §6.4 table fully covered (one test per row); schema rejects unsafe manifests; 57 new harness tests (109 total) ×3 PASS; 612 / 612 ×3; runner executes `DEFAULT_SCANNER` only, mocked transport and fake observers only; real isolation **not** verified (LAB-5) |
 | **LAB-4** ✅ (`a48b973`; §4.5) | LVT fixtures, `certgen`, lab DNS and NS fixtures, honeypot, controller, evidence protocol, freeze, compose file, Dockerfiles, `images.lock`, L3 conformance plan | Met: static review and static compose check; fixtures never execute input; 174 / 174 harness ×3, 612 / 612 ×3. **Not met, carried to LAB-5:** real digests in `images.lock` (UNPINNED) and `docker compose config` (no Docker on the development host) |
-| **LAB-5** | Prerequisites: §4.5 open items and the §4.6 environment (readiness, the execution-phase gate (`0b76702`), digest pin (`95c86c9`) done). Runtime fixes + `controller lab5` dry-run command committed (`5af4cc9`, §4.7); two PASS runs of `5af4cc9`, both bundles independently verified (§4.8); closure changes (attribution, host IPv6 prerequisite, LAB-6 capture completeness, Git diagnostics) committed, **not yet run on the VM**. Isolation dry run with **no Lilith scans** on the dedicated Ubuntu VM in Phase B: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour | `controller lab5` verdict PASS (LAB-AC-1, -2, -3 and -13 with zero scans) on two independent runs from the reviewed commit; an empirical note on T2/T3; reviewed evidence bundle; then a separate reviewed change sets `LAB5_ISOLATION_VERIFIED` |
+| **LAB-5** | Prerequisites: §4.5 open items and the §4.6 environment (readiness, the execution-phase gate (`0b76702`), digest pin (`95c86c9`) done). Runtime fixes + `controller lab5` dry-run command committed (`5af4cc9`, §4.7); two PASS runs of `5af4cc9`, both bundles independently verified (§4.8); closure changes (attribution, host IPv6 prerequisite, LAB-6 capture completeness, Git diagnostics) committed (`9367f72`): negative control + two PASS runs independently reviewed and approved for infrastructure isolation (§4.9, historical); evidence-quality hardening (F1 capture accounting, runtime provenance; 36 checks) uncommitted, **not yet run on the VM**. Isolation dry run with **no Lilith scans** on the dedicated Ubuntu VM in Phase B: preflight, detector validation, egress capture, honeypot, embedded-DNS and gateway behaviour | `controller lab5` verdict PASS (LAB-AC-1, -2, -3, -11 and -13 with zero scans) on two independent runs from the reviewed commit; an empirical note on T2/T3; reviewed evidence bundle; then a separate reviewed change sets `LAB5_ISOLATION_VERIFIED` |
 | **LAB-6** | LVT scenarios (§5.1–§5.9, §5.10 LVT part): first run, manifest freeze v1.0.0 | All LVT rows classified; the freeze follows §6.4 and T10 |
 | **LAB-7** | DVWA and Juice Shop: pin version and digest, write the ground truth from documentation **before** running, then run | Ground truth committed before the first run |
 | **LAB-8** | Release-candidate run ×2, evidence bundle, acceptance review | LAB-AC-1…13 PASS; readiness criterion 10 met |
@@ -966,10 +1064,10 @@ Each step is a separate PR with its own tests. No step changes scanner logic.
 | Lab results do not generalize to the internet (WAF variety, CDNs, localized applications) | Over-reading the lab | The report states its scope; README limitations unchanged |
 | Threat model excludes malicious in-process code | It could bypass any in-process guard | Same assumption as the existing code-only flags; documented |
 | Base image digest UNPINNED (LAB-4) | Without a digest the build is not reproducible and could be substituted (T6) | `prepare` / `up` refuse while unpinned; the digest is recorded from the registry on an acquisition host, reviewed and committed — never guessed |
-| Debian packages (`openssl`, `tcpdump`) installed without pinned versions | A rebuild can pick up different package versions | Prepared image IDs recorded host-locally and re-checked before `up`; package versions to be recorded in provenance; pinning or a snapshot mirror is a later hardening step |
+| Debian packages (`openssl`, `tcpdump`) installed without pinned versions | A rebuild can pick up different package versions | Prepared image IDs recorded host-locally, re-checked before `up` and against every running container (`running_images_prepared`, §4.9); installed versions measured in the images and recorded (`provenance_recorded`); pinning or a snapshot mirror is a later hardening step |
 | `requirements.txt` without hashes | A compromised index or mirror could substitute a package of the same version | Versions pinned with `==`; `pip check` / `pip-audit` before release; `--require-hashes` is a later hardening step |
 | Third-party targets have no lab-side budget gate | Request budgets for DVWA / Juice Shop cannot be enforced before execution | Controller refuses THIRD_PARTY targets today; when added (LAB-7) a post-hoc budget leaves LAB-AC-8 `NOT_MEASURED` (INVALID) unless a lab-side gate is added |
-| Offline capture reading while tcpdump writes (§4.7, §4.8) | A packet later than the confirmed counters line is outside the read | tcpdump's own counters (0 kernel/interface drops, flush confirmed, records ≥ written) are mandatory for LAB-5 **and** scenario runs, otherwise INCOMPLETE/FAIL / nothing sealed; capture is corroborating evidence only; it sees the harness namespace only |
+| Offline capture reading while tcpdump writes (§4.7, §4.8, §4.9) | A packet later than the confirmed counters line is outside the read; before §4.9, records read but stamped after a window end or between windows were not classified (F1) | Since §4.9: every record of every read accounted in one segment and classified; the final read is closed by a counters line (else NOT_MEASURED / `CaptureNotClosed`); packets after that line until `down -v` are never read (declared boundary); the LAB-6 run-end residual needs a closing read (LAB-6 prerequisite). Also: tcpdump's own counters (0 kernel/interface drops, flush confirmed, records ≥ written) are mandatory for LAB-5 **and** scenario runs, otherwise INCOMPLETE/FAIL / nothing sealed; capture is corroborating evidence only; it sees the harness namespace only |
 | Host IPv6 on the lab links (§4.8, run B) | Docker's bridges/veths emit IPv6 link-local traffic onto the lab links unless the host disables it | Operator prerequisite `net.ipv6.conf.default.disable_ipv6=1` (temporary, per boot), read-only checked before `up` and per link after `up`; received IPv6 still fails LAB-5 |
 | Windows host boot profile with the hypervisor disabled (§4.6) | VBS protections (HVCI, Credential Guard) off on the host during lab sessions | Lab sessions only; no credentials or browsing; return to the default profile afterwards; an operator control |
 | `controller lab5` was written and tested offline against a simulated Docker (§4.7) | Docker inspect field shapes, tcpdump line format or fixture logging could differ on the VM | Every mismatch fails closed (FAIL/INCOMPLETE, never PASS); first VM runs are reviewed before any sign-off |

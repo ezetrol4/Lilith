@@ -63,10 +63,33 @@ def runtime_versions() -> dict:
     return versions
 
 
+_DIST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_DIST_VERSION = re.compile(r"^[A-Za-z0-9.+!_-]{1,64}$")
+DISTRIBUTIONS_MAX = 256
+
+
+def installed_distributions() -> dict:
+    """Every installed Python distribution (name → version) of this image, for the controller's
+    comparison with requirements.txt. Names and versions are validated and bounded; nothing else
+    (no paths, no metadata) is reported."""
+    out = {}
+    for dist in importlib.metadata.distributions():
+        name, version = dist.metadata.get("Name"), dist.version
+        if isinstance(name, str) and _DIST_NAME.fullmatch(name) and isinstance(version, str) \
+                and _DIST_VERSION.fullmatch(version):
+            out[name] = version
+        else:
+            out["invalid-metadata"] = "invalid"
+        if len(out) >= DISTRIBUTIONS_MAX:
+            break
+    return dict(sorted(out.items()))
+
+
 def isolation(manifest, view=None) -> dict:
     attestation = verify_isolation(manifest, view)
     return {"phase": "isolation", "ok": True, "manifest_sha256": manifest.digest,
             "checks": list(attestation.checks), "runtime": runtime_versions(),
+            "distributions": installed_distributions(),
             "source_sha256": protocol.source_digest(LAB_DIR.parent)}      # the code this image carries
 
 

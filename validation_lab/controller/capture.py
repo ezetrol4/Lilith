@@ -38,11 +38,21 @@ without any address, for diagnosis from sanitized evidence.
 Completeness is not inferred from a delay: the controller confirms it from tcpdump's own counters
 (`parse_stats`) before every read (`lab.Controller.confirmed_capture_counters`). `SETTLE_S` is only
 the wait between two counters requests.
+
+Accounting (`account`, F1 of the LAB-5 evidence review of `9367f72`). A read is not a time window
+that silently ignores what lies outside it: every record of the reader output is accounted exactly
+once. The records an earlier read accounted (a `Ledger`: their count and the SHA-256 of their
+lines) must reappear unchanged as the prefix of every later read (the file only grows); every new
+record is assigned to exactly one named segment by its timestamp, the last segment being open, so
+no record falls between two windows or after the last one. The caller classifies every segment;
+the evidence reports the segment sizes, so a tail after a window end is visible and evaluated, not
+discarded.
 """
+import hashlib
 import ipaddress
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 SETTLE_S = 3.0               # wait between two counters requests (> libpcap's 1 s buffer timeout)
 CLASS_KEYS_MAX = 64          # bounded diagnostic breakdown
@@ -179,6 +189,102 @@ def parse_stats(text: str) -> list[CaptureStats]:
             for m in _STATS.finditer(text or "")]
 
 
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_SEGMENT = re.compile(r"^[a-z][a-z_]{0,31}$")
+
+
+def record_lines(text: str) -> list[str]:
+    """The reader's records in file order (non-empty lines, stripped). Callers parse the same text
+    strictly, so every element is a recognised packet summary."""
+    if not isinstance(text, str):
+        raise CaptureFormatError("capture output is not text")
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def lines_digest(lines) -> str:
+    digest = hashlib.sha256()
+    for line in lines:
+        digest.update(line.encode("utf-8") + b"\n")
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class Ledger:
+    """What earlier reads accounted: the first `records` records of the reader output, the SHA-256
+    of exactly those lines, and the latest timestamp among them."""
+    records: int = 0
+    prefix_sha256: str = EMPTY_SHA256
+    last_t: float | None = None
+
+
+@dataclass(frozen=True)
+class Accounting:
+    """One read, accounted. `segments`: name → number of records newly assigned to it (every name
+    present, zeros included); `texts`: name → those records (for classification only, never
+    reported); `ledger`: the ledger after this read."""
+    records_read: int
+    previously_accounted: int
+    segments: dict
+    texts: dict = field(repr=False)
+    ledger: Ledger
+    out_of_order: int                  # new records stamped before the latest previously accounted one
+
+    @property
+    def newly_accounted(self) -> int:
+        return sum(self.segments.values())
+
+    def as_dict(self) -> dict:
+        return {"records_read": self.records_read, "previously_accounted": self.previously_accounted,
+                "segments": dict(self.segments), "out_of_order": self.out_of_order,
+                "unaccounted": self.records_read - self.previously_accounted - self.newly_accounted}
+
+
+def account(text: str, ledger: Ledger, boundaries) -> Accounting:
+    """Accounts every record of `text` exactly once (module docstring, "Accounting").
+
+    `boundaries`: ordered `(segment name, inclusive upper timestamp)` pairs; the last bound must be
+    None (open), so no new record can fall outside every segment. A record goes to the first segment
+    whose bound is not below its timestamp. Records accounted by `ledger` must be the unchanged
+    prefix of `text` (`CaptureInconsistent` otherwise: an earlier record changed or disappeared)."""
+    boundaries = list(boundaries)
+    names = [name for name, _ in boundaries]
+    if not boundaries or boundaries[-1][1] is not None or len(set(names)) != len(names) \
+            or not all(isinstance(n, str) and _SEGMENT.fullmatch(n) for n in names) \
+            or any(b is None for _, b in boundaries[:-1]):
+        raise ValueError("capture accounting needs uniquely named segments, the last one open")
+    bounds = [float(b) for _, b in boundaries[:-1]]
+    if bounds != sorted(bounds):
+        raise ValueError("capture accounting boundaries must not decrease")
+    lines = record_lines(text)
+    if len(lines) < ledger.records or lines_digest(lines[:ledger.records]) != ledger.prefix_sha256:
+        raise CaptureInconsistent("records accounted by an earlier read changed or disappeared")
+    texts = {name: [] for name in names}
+    out_of_order, last_t = 0, ledger.last_t
+    for line in lines[ledger.records:]:
+        m = _LINE.match(line)
+        if not m:
+            raise CaptureFormatError("a capture record is not a packet summary")
+        t = float(m.group("t"))
+        if ledger.last_t is not None and t < ledger.last_t:
+            out_of_order += 1
+        name = next(n for n, b in boundaries if b is None or t <= float(b))
+        texts[name].append(line)
+        last_t = t if last_t is None else max(last_t, t)
+    accounting = Accounting(
+        records_read=len(lines), previously_accounted=ledger.records,
+        segments={name: len(texts[name]) for name in names},
+        texts={name: "\n".join(texts[name]) for name in names},
+        ledger=Ledger(len(lines), lines_digest(lines), last_t), out_of_order=out_of_order)
+    if accounting.as_dict()["unaccounted"] != 0:                   # defensive: the partition is total
+        raise CaptureInconsistent("capture accounting lost a record")
+    return accounting
+
+
+def classified_total(result: dict) -> int:
+    """Records `classify` placed in a class (each packet lands in exactly one; `other` included)."""
+    return sum(int(v) for v in result["classes"].values())
+
+
 def _window_lines(text: str, since, until) -> Counter:
     lines = Counter()
     for line in text.splitlines():
@@ -190,7 +296,8 @@ def _window_lines(text: str, since, until) -> Counter:
 
 def check_consistency(packets_text: str, syn_text: str, since=None, until=None) -> None:
     """Both passes parse strictly, every SYN-pass line in the window is also in the full pass
-    (the full pass is read first; a file only grows), and every SYN-pass packet is TCP."""
+    (the full pass is read first; a file only grows), and every SYN-pass packet is TCP. Exact only
+    for a closed read (no packet accepted between the two reader runs); callers apply it there."""
     parse(packets_text, strict=True)
     syn_packets = parse(syn_text, since, until, strict=True)
     if any(p.proto != "tcp" for p in syn_packets):

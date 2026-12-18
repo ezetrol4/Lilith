@@ -138,15 +138,30 @@ def prepared_source_problems(local=None) -> list[str]:
     return []
 
 
+def prepared_images(local=None) -> dict:
+    """The image IDs `controller prepare` recorded (Phase A, host-local `prepared.json`): a prepare
+    record, not a measurement of this run. Unreadable → {} (every consumer then fails closed)."""
+    path = Path(local or LOCAL) / "prepared.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k)[:40]: str(v)[:80] for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def observed_images(docker, names) -> dict:
+    """The image IDs the local Docker daemon holds now for the prepared tags (measured)."""
+    return {name: docker.run("image", "inspect", "--format", "{{.Id}}", f"lilith-lab/{name}:lab4",
+                             check=False).strip()[:80] for name in names}
+
+
 def up_problems(controller, docker, images) -> list[str]:
     """The `up` pre-checks (architecture §4.4 step 1, §4.6): static compose, pins, prepared image
     IDs unchanged and built from this source tree, host IPv6 prerequisite, no route overlap, no
     IPv4 default route."""
     manifest = controller.manifest
-    prepared = json.loads((LOCAL / "prepared.json").read_text(encoding="utf-8")) \
-        if (LOCAL / "prepared.json").is_file() else {}
-    current = {name: docker.run("image", "inspect", "--format", "{{.Id}}", f"lilith-lab/{name}:lab4",
-                                check=False).strip() for name in prepared}
+    prepared = prepared_images()
+    current = observed_images(docker, prepared)
     routes = host_routes()
     return controller.precheck(
         lock_images=images,
@@ -163,6 +178,7 @@ def run_lab5(controller, docker, images, evidence_dir) -> int:
     git_state = provenance_mod.git_state(repo)
     _, ipv6_observed = host_ipv6_prerequisites()
     prepared = prepared_source()
+    images_prepared = prepared_images()
     provenance = {
         "git_sha": git_state.head, "tree_clean": git_state.clean, "git": git_state.as_dict(),
         "source_sha256": protocol.source_digest(repo),
@@ -176,6 +192,7 @@ def run_lab5(controller, docker, images, evidence_dir) -> int:
         "docker_server": docker.run("version", "--format", "{{.Server.Version}}", check=False).strip()[:40],
         "compose_version": docker.compose("version", "--short", check=False).strip()[:40],
         "host": lab5_mod.host_os(),
+        "images": {"prepared": images_prepared, "observed": observed_images(docker, images_prepared)},
     }
     def host_problems():
         problems = up_problems(controller, docker, images)
@@ -188,7 +205,8 @@ def run_lab5(controller, docker, images, evidence_dir) -> int:
     run = lab5_mod.Lab5Run(controller, docker, doc=compose_mod.render(manifest), host_problems=host_problems,
                            host_ipv6_default_route=host_ipv6_default_route,
                            expected_runtime=provenance_mod.expected_runtime(repo), local_dir=LOCAL,
-                           provenance=provenance, source_sha256=provenance["source_sha256"])
+                           provenance=provenance, source_sha256=provenance["source_sha256"],
+                           prepared_images=images_prepared, expected_pins=provenance_mod.requirement_pins(repo))
     run.execute()
     path, verdict = run.write_bundle(evidence_dir)
     print(f"LAB-5 {run.session_id}: {verdict}; evidence {path}")

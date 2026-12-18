@@ -8,7 +8,8 @@ Every call is validated as a whole argv before anything runs (`validate_argv`):
   `--workdir`, `--privileged`, `--index` or any other option;
 - the egress-capture container is reachable **only** through the fixed offline PCAP reader
   (`capture_read_argv`): service `egress-capture`, user `65534:65534`, file `/capture/raw.pcap`
-  and one of exactly two tcpdump command lines (all packets, SYN-only). Nothing about it is
+  and one of exactly two tcpdump command lines (all packets, SYN-only), plus one fixed
+  `dpkg-query` package listing (`capture_packages_argv`, same user). Nothing about it is
   caller-controlled; there is no root fallback.
 
 Live capture vs offline reading (LAB-5 runtime finding): the live capture (compose `command`,
@@ -80,6 +81,20 @@ def capture_log_argv() -> tuple[str, ...]:
 
 _CAPTURE_CONTROL_ARGVS = frozenset({capture_signal_argv(), capture_log_argv()})
 
+# Installed package versions (provenance, LAB-5 evidence hardening). One fixed dpkg-query format
+# for every image; in the capture it is a third fixed argv, unprivileged like the reader (it
+# reads the dpkg database only; no network, no file argument, nothing caller-controlled).
+PACKAGE_QUERY = ("dpkg-query", "-W", "-f", "${db:Status-Abbrev}${Package}=${Version}\\n")
+PACKAGE_QUERY_TIMEOUT_S = 60.0
+
+
+def capture_packages_argv() -> tuple[str, ...]:
+    return ("compose", "-p", PROJECT, "-f", COMPOSE_FILE, "exec", "-T", "--user", CAPTURE_READER_USER,
+            CAPTURE_SERVICE, *PACKAGE_QUERY)
+
+
+_CAPTURE_EXEC_ARGVS = _CAPTURE_ARGVS | {capture_packages_argv()}
+
 
 def validate_argv(args, services=None) -> None:
     """Raises DockerError unless the whole argv is allowed. `services`: the lab's compose service
@@ -111,7 +126,7 @@ def validate_argv(args, services=None) -> None:
 
 
 def _validate_exec(full, rest, services) -> None:
-    if full in _CAPTURE_ARGVS:
+    if full in _CAPTURE_EXEC_ARGVS:
         return
     i = 0
     while i < len(rest) and rest[i].startswith("-"):
@@ -163,6 +178,10 @@ class DockerCLI:
         tcpdump exit (unreadable or truncated file, privilege problem) is a DockerError."""
         limit = CAPTURE_READ_TIMEOUT_S if timeout is None else min(float(timeout), CAPTURE_READ_TIMEOUT_S)
         return self.run(*capture_read_argv(operation), check=True, timeout=limit)
+
+    def capture_packages(self) -> str:
+        """Installed package versions in the capture image (fixed unprivileged dpkg-query)."""
+        return self.run(*capture_packages_argv(), check=True, timeout=PACKAGE_QUERY_TIMEOUT_S)
 
     def signal_capture(self) -> None:
         """Asks the live tcpdump for its counters (fixed SIGUSR1 to the capture service only)."""

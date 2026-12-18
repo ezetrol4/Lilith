@@ -125,6 +125,82 @@ def expected_runtime(repo_root) -> dict:
     return pins
 
 
+def canonical_distribution(name: str) -> str:
+    """PEP 503 normalised distribution name (`Django` → `django`, `typing_extensions` →
+    `typing-extensions`)."""
+    return re.sub(r"[-_.]+", "-", str(name)).lower()
+
+
+# The environment the harness image installs requirements.txt in (python:3.15.2-slim, Debian, on
+# the Linux lab VM). Fixed, never taken from the host running the controller or the tests, so a
+# Windows development host evaluates `tzdata ; sys_platform == "win32"` exactly as the VM does.
+TARGET_ENVIRONMENT = {"sys_platform": "linux"}
+_PIN_LINE = re.compile(r"^(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)==(?P<version>[A-Za-z0-9][A-Za-z0-9_.+!-]*)"
+                       r"\s*(?:;\s*(?P<marker>[^#]*?))?\s*(?:#.*)?$")
+_MARKER = re.compile(r"""^(?P<var>[a-z_]+)\s*(?P<op>==|!=)\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)')$""")
+
+
+class RequirementsError(ValueError):
+    """requirements.txt holds a line or condition the provenance check cannot evaluate exactly."""
+
+
+def marker_applies(marker: str, environment: dict) -> bool:
+    """Evaluates one environment marker. Supported: exactly `sys_platform == "<v>"` or `!= "<v>"`.
+    Anything else (other variables, `and`/`or`, version comparisons, malformed text) is a
+    RequirementsError: never guessed, so it can never count as a successful verification."""
+    m = _MARKER.match(str(marker).strip())
+    if not m or m["var"] not in environment or m["var"] != "sys_platform":
+        raise RequirementsError("unsupported or malformed environment marker")
+    value = m["dq"] if m["dq"] is not None else m["sq"]
+    return (environment[m["var"]] == value) == (m["op"] == "==")
+
+
+def parse_requirement_pins(text: str, environment=None) -> dict:
+    """{canonical name: version} of every exact pin that applies in `environment` (default: the
+    Linux harness target). Blank and comment lines are skipped; any other line must be
+    `name==version [; marker] [# comment]`, else RequirementsError (no ranges, options, includes,
+    hashes or duplicates)."""
+    environment = TARGET_ENVIRONMENT if environment is None else environment
+    pins = {}
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PIN_LINE.match(line)
+        if not m:
+            raise RequirementsError("requirements.txt line is not an exact pin")
+        name = canonical_distribution(m["name"])
+        if name in pins:
+            raise RequirementsError("requirements.txt pins a distribution twice")
+        marker = m["marker"]
+        if marker is not None and not marker.strip():
+            raise RequirementsError("empty environment marker")
+        if marker is None or marker_applies(marker, environment):
+            pins[name] = m["version"]
+    return pins
+
+
+def requirement_pins(repo_root, environment=None) -> dict | None:
+    """Every pin of requirements.txt that applies in the Linux harness image (transitive
+    dependencies included), or None when the file is missing or holds anything the check cannot
+    evaluate exactly; the caller then leaves `provenance_recorded` NOT_MEASURED."""
+    try:
+        return parse_requirement_pins((Path(repo_root) / "requirements.txt").read_text(encoding="utf-8"),
+                                      environment) or None
+    except (OSError, UnicodeDecodeError, RequirementsError):
+        return None
+
+
+def distribution_problems(pins: dict, installed: dict) -> dict:
+    """Compares the harness's installed distributions with every pin. `mismatched` / `missing`
+    fail provenance; `unpinned` (installed but not in requirements.txt, e.g. the base image's pip)
+    is reported, not failed."""
+    installed = {canonical_distribution(k): str(v) for k, v in installed.items()}
+    return {"mismatched": sorted(n for n, v in pins.items() if n in installed and installed[n] != v),
+            "missing": sorted(n for n in pins if n not in installed),
+            "unpinned": sorted(n for n in installed if n not in pins)}
+
+
 def runtime_matches(expected: dict, reported: dict | None) -> bool:
     if not reported:
         return False

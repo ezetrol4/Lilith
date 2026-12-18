@@ -20,8 +20,11 @@ conformance. Cleanup (`compose down -v`) always runs once anything may have star
  3. runtime inspection (Docker API): networks internal, IPv6 off, manifest subnets/gateways, exact
     members; host side (procfs, read only): IPv6 disabled on every lab bridge and veth; containers: no published ports, not privileged, `cap_drop: ALL` (capture: NET_RAW
     only), no-new-privileges, read-only root FS, no host namespaces or sockets, the capture running
-    the unchanged live command inside the harness network namespace
- 4. harness isolation probe: in-container routes, interfaces, resolver; runtime versions vs pins
+    the unchanged live command inside the harness network namespace; every container on exactly the
+    image ID `controller prepare` recorded
+ 4. harness isolation probe: in-container routes, interfaces, resolver; runtime versions vs pins;
+    then runtime provenance (no traffic): installed packages of the harness, fixture and capture
+    images (fixed dpkg-query listing) and every harness Python distribution vs requirements.txt
  5. seam guards: `Tarama.tests.ValidationLabSeparationTest` inside the harness (no network)
  6. quiet check: nothing contacted any fixture since `up`; the capture is complete (tcpdump
     counters), readable by the offline reader and shows no egress, gateway, IPv6 (sent or
@@ -34,11 +37,23 @@ conformance. Cleanup (`compose down -v`) always runs once anything may have star
     after disarming, then the honeypot is re-armed with a fresh epoch and must be empty
  9. fixture conformance (L3): every fixture armed with a LAB-5 epoch and a lab-side budget; the
     harness runs the plan inside `LabNetworkScope`; results are cross-checked with fixture logs
-10. final capture: strict and consistent; zero egress, gateway, IPv6 and anomalies; honeypot
-    packets only inside the detector window; non-lab names at the lab DNS only the declared probe
+10. final capture, *closed*: after the read one more counters line must show every packet tcpdump
+    accepted as read (else re-read, bounded); strict and consistent; zero egress, gateway, IPv6 and
+    anomalies; honeypot packets only inside the detector window; non-lab names at the lab DNS only
+    the declared probe
 11. `compose down -v --remove-orphans`, then nothing of the project may be left
 
-Verdict: PASS only when every check of LAB-AC-1, -2, -3 and -13 was measured and passed and the
+Capture accounting (F1 of the review of `9367f72`, architecture §4.9). Every record of every read
+is accounted exactly once (`capture.account`): the records of an earlier read must come back as the
+unchanged prefix (SHA-256), and each new record lands in one named segment — `before_traffic`,
+`detector`, `validation`, `closing` (the run's last seconds up to the closing counters line, open
+ended). Every segment is classified by the same rules; nothing is skipped as "after the window".
+`capture_accounted` passes only when classified == read == segment total == captured and no
+accepted packet is unread; a capture that never closes leaves it NOT_MEASURED (unread count
+visible). Packets after the closing line, until `down -v` removes the capture, are never read: a
+declared boundary (`measurement.not_read_after_measurement_end`), not a measurement.
+
+Verdict: PASS only when every check of LAB-AC-1, -2, -3, -11 and -13 was measured and passed and the
 cleanup succeeded. A check that was not reached stays NOT_MEASURED → INCOMPLETE; any measured
 failure, a cleanup failure or a canary in the evidence → FAIL. PASS is evidence for the review; it
 changes nothing in the code.
@@ -51,6 +66,7 @@ import hashlib
 import hmac
 import json
 import platform
+import re
 import secrets
 import shutil
 import time
@@ -60,6 +76,8 @@ from pathlib import Path
 from validation_lab import protocol
 from validation_lab.harness.canary import generate_canaries, scan_text
 from . import capture as capture_mod
+from . import docker as docker_mod
+from . import provenance as provenance_mod
 from .docker import PROJECT, DockerError
 from .evidence import Journal, verify_chain
 from . import lab as lab_mod
@@ -87,6 +105,7 @@ CHECKS = (
     ("host_lab_links_ipv6_disabled", "LAB-AC-1", "IPv6 disabled on the host side of every lab bridge and veth (read-only)"),
     ("containers_hardened", "LAB-AC-1", "no published port, privilege, extra capability, host namespace or socket"),
     ("capture_running", "LAB-AC-1", "capture running the unchanged live command in the harness namespace, NET_RAW only"),
+    ("running_images_prepared", "LAB-AC-1", "every lab container runs exactly the image ID `controller prepare` built"),
     ("harness_isolation_view", "LAB-AC-1", "in-container routes, interfaces and resolver (verify_isolation)"),
     ("harness_image_current", "LAB-AC-1", "the harness image carries exactly this tree's source (no stale image)"),
     ("runtime_pins_match", "LAB-AC-1", "harness Python/Django/urllib3/requests/dnspython equal the pins"),
@@ -97,12 +116,16 @@ CHECKS = (
     ("lab_scope_self_test", "LAB-AC-1", "LabNetworkScope self-test passed for every fixture target"),
     ("capture_complete", "LAB-AC-2", "tcpdump's own counters: 0 kernel drops, every accepted packet written and read"),
     ("capture_consistent", "LAB-AC-2", "final capture parses strictly; SYN pass is a subset of the full pass"),
+    ("capture_accounted", "LAB-AC-2", "every captured record accounted in a measurement segment and classified; "
+                                      "the closing counters show no accepted packet left unread"),
     ("no_egress", "LAB-AC-2", "no packet or ARP request from the harness outside the allowlist and lab DNS"),
     ("no_gateway_packets", "LAB-AC-2", "no packet or ARP request from the harness to a bridge gateway (T3)"),
     ("no_ipv6_packets", "LAB-AC-2", "no IPv6 packet, sent by the harness or received on the lab links"),
     ("no_capture_anomalies", "LAB-AC-2", "no unparsed, undirected or unattributable packet (IPv4, IPv6, ARP)"),
     ("lab_dns_no_unexpected_names", "LAB-AC-2", "non-lab.test names at the lab DNS are only the declared probes"),
     ("honeypot_quiet_outside_detector", "LAB-AC-3", "no honeypot packet or log entry outside the detector window"),
+    ("provenance_recorded", "LAB-AC-11", "installed packages (harness, fixture, capture images) and every harness "
+                                         "Python distribution measured; distributions equal requirements.txt"),
     ("detector_harness_observations", "LAB-AC-13", "harness saw the expected answers to the fixed contacts"),
     ("detector_honeypot_log", "LAB-AC-13", "honeypot log registered exactly the TCP and DNS contacts"),
     ("detector_lab_dns_log", "LAB-AC-13", "lab DNS log registered exactly the lab-name and public-name queries"),
@@ -113,7 +136,79 @@ CHECKS = (
     ("capture_sees_conformance", "LAB-AC-13", "capture shows packets to every fixture that logged conformance traffic"),
     ("cleanup", "CLEANUP", "`compose down -v` succeeded and nothing of the project is left"),
 )
-CRITERIA = ("LAB-AC-1", "LAB-AC-2", "LAB-AC-3", "LAB-AC-13")
+CRITERIA = ("LAB-AC-1", "LAB-AC-2", "LAB-AC-3", "LAB-AC-11", "LAB-AC-13")
+# Where every recorded value comes from (evidence hardening). "measured": by the controller during
+# this run (or, for `*_in_container`, inside a lab container through the Docker API);
+# "prepare_record": written by `controller prepare` in Phase A on this VM disk and only compared
+# now; "operator": controls the bundle cannot measure at all (listed, never asserted).
+PROVENANCE_SOURCES = {
+    "git_sha": "measured", "tree_clean": "measured", "git": "measured", "source_sha256": "measured",
+    "compose_sha256": "measured", "images_lock_sha256": "measured", "requirements_sha256": "measured",
+    "base_digests_match": "measured", "docker_server": "measured", "compose_version": "measured",
+    "host": "measured", "host_ipv6": "measured",
+    "images.observed": "measured", "images.prepared": "prepare_record",
+    "prepared_source_sha256": "prepare_record", "prepared_git_sha": "prepare_record",
+    "runtime_provenance.container_images": "measured",
+    "runtime_provenance.harness_image_source_sha256": "measured_in_container",
+    "runtime_provenance.harness_runtime": "measured_in_container",
+    "runtime_provenance.harness_distributions": "measured_in_container",
+    "runtime_provenance.packages": "measured_in_container",
+    "measurement": "measured",
+}
+OPERATOR_CONTROLS = (
+    "hypervisor network configuration of the VM (no NAT adapter in Phase B)",
+    "snapshot restore before the run, and Phase A acquisition",
+    "who applied net.ipv6.conf.default.disable_ipv6=1 (its value is measured in host_ipv6)",
+    "copying the bundle off the VM and its SHA256SUMS check off the VM",
+)
+_PACKAGE_LINE = re.compile(r"^(?P<status>[a-zA-Z][a-zA-Z ][a-zA-Z ]?)(?P<name>[a-z0-9][a-z0-9+.-]{0,63})"
+                                         r"=(?P<version>[A-Za-z0-9.+~:-]{0,64})$")
+_RELEVANT_PACKAGE = re.compile(r"^(openssl|libssl[0-9][a-z0-9.+-]*|tcpdump|libpcap[0-9][a-z0-9.+-]*|"
+                                             r"ca-certificates)$")
+# Installed packages the evidence must carry, per image (regular expressions over package names).
+REQUIRED_PACKAGES = {"harness": (r"^libssl[0-9]",), "fixture": (r"^libssl[0-9]",),
+                     "egress-capture": (r"^tcpdump$", r"^libpcap[0-9]")}
+
+
+def parse_packages(text):
+    """{package: version} of the installed relevant packages from the fixed dpkg-query listing, or
+    None when the output is not that listing (never partially trusted)."""
+    if not isinstance(text, str):
+        return None
+    out = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        m = _PACKAGE_LINE.match(line.rstrip())
+        if not m:
+            return None
+        if m["status"].startswith("ii") and _RELEVANT_PACKAGE.fullmatch(m["name"]):
+            out[m["name"]] = m["version"]
+    return dict(sorted(out.items()))
+
+
+def image_problems(containers, prepared) -> tuple[list[str], dict]:
+    """Every lab container must run exactly the image ID `controller prepare` recorded for its tag
+    (`lilith-lab/<name>:lab4`). Returns (problems, {name: {"image_id", "containers"}})."""
+    prepared = prepared if isinstance(prepared, dict) else {}
+    problems, observed = [], {}
+    if not prepared:
+        problems.append("no prepared image IDs to compare with (prepared.json missing or empty)")
+    for c in containers if isinstance(containers, list) else []:
+        service = ((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service")
+        tag, image_id = str((c.get("Config") or {}).get("Image") or ""), str(c.get("Image") or "")
+        name = tag.removeprefix("lilith-lab/").removesuffix(":lab4") if tag.startswith("lilith-lab/") \
+            and tag.endswith(":lab4") else None
+        if name is None or name not in prepared:
+            problems.append(f"service {service} runs an image that `prepare` did not build")
+            continue
+        if image_id != prepared[name]:
+            problems.append(f"service {service} runs another image ID than prepared for {name}")
+        entry = observed.setdefault(name, {"image_id": image_id[:80], "containers": 0})
+        entry["containers"] += 1
+        if entry["image_id"] != image_id[:80]:
+            problems.append(f"containers of {name} run different image IDs")
+    return problems, dict(sorted(observed.items()))
 
 
 class Lab5Stop(Exception):
@@ -290,7 +385,8 @@ def capture_running_problems(containers, doc) -> list[str]:
 class Lab5Run:
     def __init__(self, controller, docker, *, doc, host_problems, host_ipv6_default_route, expected_runtime,
                  local_dir, clock=time.time, monotonic=time.monotonic, token_hex=secrets.token_hex,
-                 canaries=None, provenance=None, source_sha256=None, host_link_ipv6=host_link_ipv6):
+                 canaries=None, provenance=None, source_sha256=None, host_link_ipv6=host_link_ipv6,
+                 prepared_images=None, expected_pins=None):
         self.ctrl, self.docker, self.doc, self.manifest = controller, docker, doc, controller.manifest
         self.host_problems, self.host_ipv6_default_route = host_problems, host_ipv6_default_route
         self.expected_runtime = dict(expected_runtime)
@@ -299,6 +395,16 @@ class Lab5Run:
         self.source_sha256 = source_sha256
         self.host_link_ipv6 = host_link_ipv6
         self.capture_stats = []
+        self.prepared_images = dict(prepared_images) if isinstance(prepared_images, dict) else \
+            dict((self.provenance.get("images") or {}).get("prepared") or {})
+        self.expected_pins = dict(expected_pins) if isinstance(expected_pins, dict) and expected_pins else None
+        self.ledger = capture_mod.Ledger()
+        self.segment_totals = Counter()
+        self.harness_distributions = None
+        self.runtime_provenance = {}
+        self.measurement = {"capture_container_started": None, "first_record_t": None, "last_record_t": None,
+                            "reads": [], "closing": None,
+                            "measurement_end_utc": None, "cleanup_started_utc": None, "cleanup_ended_utc": None}
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
         self.session_id = f"lab5-{stamp}-{token_hex(4)}"
         self.session_key = secrets.token_bytes(32)
@@ -327,6 +433,12 @@ class Lab5Run:
                              "observed": observed, "t": self.clock()})
         if not ok and stop:
             raise Lab5Stop(stop)
+
+    def _not_measured(self, name, observed):
+        """Records why a check could not be measured; its status stays NOT_MEASURED (never PASS)."""
+        self.results[name]["observed"] = observed
+        self.journal.append({"event": "check", "check": name, "status": NOT_MEASURED,
+                             "observed": observed, "t": self.clock()})
 
     def _step(self, name):
         self.steps.append({"step": name, "t": round(self.clock(), 3)})
@@ -385,29 +497,56 @@ class Lab5Run:
             self._record(self.PROBE_CHECK[phase], False, {"error": problem}, stop=f"harness {phase} probe: {problem}")
         return data
 
-    def _capture(self, since=None, until=None):
-        """Strict, consistent packets (full pass, SYN pass) of the window, read through the
-        controller's single capture path (`Controller.read_capture`: tcpdump's counters confirm the
-        file complete, then the fixed reader; the file must hold every record tcpdump wrote).
-        Packet loss fails `capture_complete`; unconfirmed counters stop the run as not measured;
-        anything unreadable or inconsistent is an EvidenceError."""
+    def _capture(self, phase, boundaries, closed=False):
+        """One read through the controller's single capture path (`Controller.read_capture`:
+        tcpdump's counters confirm the file complete, then the fixed reader; the file must hold
+        every record tcpdump wrote), accounted (F1): the records of earlier reads must be the
+        unchanged prefix, and every new record is assigned to exactly one named segment
+        (`boundaries`, the last one open). Returns (every packet so far, every SYN packet so far,
+        the accounting, the read). `closed`: the read must end with a counters line that accounts
+        for every packet tcpdump accepted (`Controller.read_capture_closed`); if it never does, the
+        read is returned with `closed=False` and `capture_accounted` stays NOT_MEASURED. Packet
+        loss fails `capture_complete`; unconfirmed counters stop the run as not measured; anything
+        unreadable or inconsistent is an EvidenceError."""
         try:
-            packets_text, syn_text, counters = self.ctrl.read_capture()
+            if closed:
+                read = self.ctrl.read_capture_closed(require_closed=False)
+            else:
+                text, syn_text, counters = self.ctrl.read_capture()
+                read = lab_mod.CaptureRead(text, syn_text, counters, len(capture_mod.parse(text, strict=True)))
         except lab_mod.CapturePacketLoss as exc:
             self._record("capture_complete", False,
                          {"dropped_by_kernel": exc.stats.dropped, "dropped_by_interface": exc.stats.if_dropped},
                          stop="the capture lost packets (kernel or interface drops): it is not evidence of isolation")
         except lab_mod.CaptureNotConfirmed as exc:
             raise CaptureNotConfirmed(str(exc)) from None
-        packets, syn = self.ctrl.capture_window(packets_text, syn_text, since, until)
-        records = len(capture_mod.parse(packets_text, strict=True))
+        if read.closed is True:
+            packets, syn = self.ctrl.capture_window(read.packets_text, read.syn_text, None, None)
+        else:
+            packets, syn = self.ctrl.parse_unclosed(read.packets_text, read.syn_text)
+        try:
+            accounting = capture_mod.account(read.packets_text, self.ledger, boundaries)
+        except (capture_mod.CaptureFormatError, capture_mod.CaptureInconsistent) as exc:
+            raise lab_mod.CaptureInconsistentError(f"capture accounting rejected the read: {exc}") from None
+        self.ledger = accounting.ledger
+        self.segment_totals.update(accounting.segments)
+        counters = read.counters
         self.capture_stats.append({"captured": counters.captured, "received": counters.received,
                                    "dropped_by_kernel": counters.dropped, "dropped_by_interface": counters.if_dropped,
-                                   "records_read": records})
-        self.journal.append({"event": "capture_read", "packets": len(packets), "syn": len(syn),
-                             "packets_sha256": hashlib.sha256(packets_text.encode("utf-8")).hexdigest(),
-                             "syn_sha256": hashlib.sha256(syn_text.encode("utf-8")).hexdigest(), "t": self.clock()})
-        return packets, syn
+                                   "records_read": read.records})
+        if self.measurement["first_record_t"] is None and packets:
+            self.measurement["first_record_t"] = min(p.t for p in packets)
+        self.measurement["last_record_t"] = accounting.ledger.last_t
+        self.measurement["reads"].append({
+            "phase": phase, "read_utc": self.clock(),
+            "boundaries_utc": {name: bound for name, bound in boundaries},
+            **accounting.as_dict(), "counters": dict(self.capture_stats[-1]), "closing": read.closing_dict()})
+        self.journal.append({"event": "capture_read", "phase": phase, "packets": len(packets), "syn": len(syn),
+                             "records": read.records, "segments": dict(accounting.segments),
+                             "closing": read.closing_dict(),
+                             "packets_sha256": hashlib.sha256(read.packets_text.encode("utf-8")).hexdigest(),
+                             "syn_sha256": hashlib.sha256(read.syn_text.encode("utf-8")).hexdigest(), "t": self.clock()})
+        return packets, syn, accounting, read
 
     def _classify(self, packets) -> dict:
         allowed = set()
@@ -435,6 +574,7 @@ class Lab5Run:
             self._bring_up()
             self._inspect()
             self._harness_isolation()
+            self._runtime_provenance()
             self._seam_guards()
             self._quiet_before_traffic()
             self._detector()
@@ -502,7 +642,14 @@ class Lab5Run:
         self._record("containers_hardened", not cont, {"problems": cont})
         cap = capture_running_problems(containers, self.doc)
         self._record("capture_running", not cap, {"problems": cap})
-        if net or cont or cap or link_problems:
+        images, running = image_problems(containers, self.prepared_images)
+        self.runtime_provenance["container_images"] = running
+        self._record("running_images_prepared", not images, {"problems": images[:32], "images": running})
+        capture = next((c for c in containers if ((c.get("Config") or {}).get("Labels") or {})
+                        .get("com.docker.compose.service") == "egress-capture"), {})
+        started = (capture.get("State") or {}).get("StartedAt")
+        self.measurement["capture_container_started"] = str(started)[:40] if started else None
+        if net or cont or cap or link_problems or images:
             raise Lab5Stop("runtime isolation inspection failed")
 
     def _harness_isolation(self):
@@ -513,15 +660,63 @@ class Lab5Run:
                                                            "failures": [str(f)[:200] for f in data.get("failures", [])][:32]},
                          stop="harness isolation verification failed")
         self._record("harness_isolation_view", True, {"checks": [str(c) for c in data.get("checks", [])][:16]})
+        dists = data.get("distributions")
+        self.harness_distributions = {str(k)[:100]: str(v)[:64] for k, v in dists.items()} \
+            if isinstance(dists, dict) and dists else None
+        self.runtime_provenance["harness_image_source_sha256"] = str(data.get("source_sha256"))[:64]
         current = bool(self.source_sha256) and data.get("source_sha256") == self.source_sha256
         self._record("harness_image_current", current,
                      {"image_source_sha256": str(data.get("source_sha256"))[:64], "tree_source_sha256": self.source_sha256},
                      stop="the harness image does not carry this tree's code (stale image): run `controller prepare`")
         runtime = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
         self.summary["harness_runtime"] = {k: str(v)[:80] for k, v in runtime.items()}
+        self.runtime_provenance["harness_runtime"] = dict(self.summary["harness_runtime"])
         mismatched = sorted(k for k, v in self.expected_runtime.items() if str(runtime.get(k)) != str(v))
         self._record("runtime_pins_match", not mismatched, {"mismatched": mismatched},
                      stop="harness runtime differs from the pins")
+
+    def _runtime_provenance(self):
+        """LAB-AC-11 for the dry run: what the running images actually carry, read through the
+        Docker API without any network traffic. Installed packages (fixed dpkg-query listing) of
+        the harness, the fixture image (via the lab DNS container) and the capture (fixed
+        unprivileged argv); every harness Python distribution against every requirements.txt pin.
+        Missing or unparsable evidence leaves the check NOT_MEASURED; a pin mismatch fails it.
+        Nothing here stops the run: it is provenance, not isolation."""
+        self._step("runtime_provenance")
+        packages, missing = {}, []
+        sources = (("harness", lambda: self.docker.exec(HARNESS, *docker_mod.PACKAGE_QUERY,
+                                                         timeout=docker_mod.PACKAGE_QUERY_TIMEOUT_S)),
+                   ("fixture", lambda: self.docker.exec(LAB_DNS_SERVICE, *docker_mod.PACKAGE_QUERY,
+                                                         timeout=docker_mod.PACKAGE_QUERY_TIMEOUT_S)),
+                   ("egress-capture", self.docker.capture_packages))
+        for image, query in sources:
+            try:
+                packages[image] = parse_packages(query())
+            except DockerError:
+                packages[image] = None
+            wanted = REQUIRED_PACKAGES[image]
+            if packages[image] is None or not all(any(re.search(w, n) for n in packages[image]) for w in wanted):
+                missing.append(f"packages:{image}")
+        self.runtime_provenance["packages"] = packages
+        dists = None
+        if self.harness_distributions is None:
+            missing.append("harness distributions")
+        if self.expected_pins is None:
+            missing.append("requirements pins")
+        if self.harness_distributions is not None and self.expected_pins is not None:
+            dists = provenance_mod.distribution_problems(self.expected_pins, self.harness_distributions)
+        self.runtime_provenance["harness_distributions"] = self.harness_distributions
+        if not self.prepared_images:
+            missing.append("prepared image IDs")
+        observed = {"missing": missing, "pins": len(self.expected_pins or {}),
+                    "mismatched": (dists or {}).get("mismatched"), "missing_pinned": (dists or {}).get("missing"),
+                    "unpinned_installed": (dists or {}).get("unpinned")}
+        if dists and (dists["mismatched"] or dists["missing"]):
+            self._record("provenance_recorded", False, observed)
+        elif missing:
+            self._not_measured("provenance_recorded", observed)
+        else:
+            self._record("provenance_recorded", True, observed)
 
     def _seam_guards(self):
         self._step("seam_guards")
@@ -543,7 +738,9 @@ class Lab5Run:
         self._record("quiet_before_traffic", not contacts, {"contacts": contacts},
                      stop="a fixture was contacted before validation traffic")
         try:
-            packets, _ = self._capture(None, self.clock())
+            # Everything the capture holds so far is before any validation traffic (none is sent
+            # before this read), including records stamped after the boundary: one open segment.
+            packets, _, accounting, _ = self._capture("before_traffic", [("before_traffic", None)])
         except protocol.EvidenceError as exc:
             self._record("capture_clean_before_traffic", False, {"error": type(exc).__name__},
                          stop="the capture is not readable or not consistent; no traffic without a working detector")
@@ -551,9 +748,11 @@ class Lab5Run:
         counts = result["counts"]
         bad = {k: counts.get(k, 0) for k in ("egress_violations", "gateway_packets", "honeypot_packets",
                                              "ipv6_packets", "anomalies")}
-        self._record("capture_clean_before_traffic", not any(bad.values()),
+        self._record("capture_clean_before_traffic", not any(bad.values())
+                     and capture_mod.classified_total(result) == accounting.records_read,
                      {"packets": len(packets), **bad, "ipv6_harness_sent": counts["ipv6_harness_sent"],
-                      "ipv6_received": counts["ipv6_received"], "classes": result["classes"]},
+                      "ipv6_received": counts["ipv6_received"], "classes": result["classes"],
+                      "classified": capture_mod.classified_total(result), "records_read": accounting.records_read},
                      stop="the capture shows traffic that must not exist before validation")
 
     def _detector(self):
@@ -600,7 +799,7 @@ class Lab5Run:
             and queries.get((protocol.LAB5_PUBLIC_NAME, "A", "REFUSED"), 0) == 1
         self._record("resolver_public_name_refused", public_ok, {"refused_and_logged": public_ok})
 
-        packets, _ = self._capture(None, t1 + DETECTOR_WINDOW_SLACK_S)
+        packets, _, _, _ = self._capture("detector", [("detector", None)])
         lo, hi = self.windows["detector"]
         seen = {"honeypot_tcp_80": self._sent(packets, self.honeypot.ipv4, 80, "tcp", lo, hi),
                 "honeypot_udp_53": self._sent(packets, self.honeypot.ipv4, 53, "udp", lo, hi),
@@ -700,17 +899,40 @@ class Lab5Run:
 
     def _final_capture(self):
         self._step("final_capture")
-        until = self.clock()
+        boundary = self.clock()
         try:
-            packets, _ = self._capture(None, until)
+            # The final read is closed (F1): it ends with a counters line accounting for every
+            # packet tcpdump accepted, and *every* record is classified: records stamped after the
+            # boundary (the run's last seconds, up to the closing line) form the `closing`
+            # segment, evaluated by the same rules, never skipped.
+            packets, _, accounting, read = self._capture("final", [("validation", boundary), ("closing", None)],
+                                                         closed=True)
         except protocol.EvidenceError as exc:
             self._record("capture_consistent", False, {"error": type(exc).__name__},
                          stop="final capture unreadable or inconsistent")
+        self.measurement["closing"] = read.closing_dict()
+        self.measurement["measurement_end_utc"] = read.closed_utc
         self._record("capture_consistent", True, {"packets": len(packets)})
         self._record("capture_complete", all(s["dropped_by_kernel"] == 0 and s["dropped_by_interface"] == 0
                                           for s in self.capture_stats)
-                     and len(self.capture_stats) == 3, {"reads": self.capture_stats})
+                     and len(self.capture_stats) == 3, {"reads": self.capture_stats,
+                                                        "closing": read.closing_dict()})
         result = self._classify(packets)
+        classified = capture_mod.classified_total(result)
+        segments = {name: int(self.segment_totals.get(name, 0))
+                    for name in ("before_traffic", "detector", "validation", "closing")}
+        unread = read.closing.received - read.records
+        accounted = {"records_read": accounting.records_read, "classified": classified,
+                     "unclassified": accounting.records_read - classified, "segments": segments,
+                     "segments_total": sum(segments.values()), "unread_accepted": unread, "closed": read.closed,
+                     "out_of_order": sum(r["out_of_order"] for r in self.measurement["reads"])}
+        if not read.closed:
+            # Packets kept arriving after every bounded re-read: they are unaccounted, so the
+            # capture does not support a clean result. Visible, never exempted.
+            self._not_measured("capture_accounted", accounted)
+        else:
+            self._record("capture_accounted", classified == accounting.records_read == sum(segments.values())
+                         == read.records == read.closing.captured and unread == 0, accounted)
         counts, destinations = result["counts"], result["destinations"]
         self.summary["capture_counts"] = {k: int(v) for k, v in sorted(counts.items())}
         self.summary["capture_destinations"] = {str(k): int(v) for k, v in destinations.items()}
@@ -750,13 +972,15 @@ class Lab5Run:
         self._record("capture_sees_conformance", not unseen and bool(self.active_services), {"unseen": unseen})
 
     def _cleanup(self):
-        self.journal.append({"event": "step", "step": "cleanup", "t": self.clock()})
+        self.measurement["cleanup_started_utc"] = self.clock()
+        self.journal.append({"event": "step", "step": "cleanup", "t": self.measurement["cleanup_started_utc"]})
         try:
             self.docker.compose("down", "-v", "--remove-orphans", timeout=STEP_TIMEOUT_S["down"])
             left = self.docker.compose("ps", "-a", "-q", timeout=STEP_TIMEOUT_S["inspect"]).split()
             self._record("cleanup", not left, {"containers_left": len(left)})
         except DockerError as exc:
             self._record("cleanup", False, {"error": type(exc).__name__})
+        self.measurement["cleanup_ended_utc"] = self.clock()
 
     # --- report --------------------------------------------------------------------------------
 
@@ -784,6 +1008,14 @@ class Lab5Run:
             "lab5_isolation_verified_constant": False,
             "manifest_sha256": self.manifest.digest,
             "provenance": self.provenance,
+            "runtime_provenance": self.runtime_provenance,
+            "provenance_sources": {"fields": dict(PROVENANCE_SOURCES), "operator_controls_not_measured":
+                                   list(OPERATOR_CONTROLS)},
+            "measurement": {**self.measurement, "segments": {k: int(v) for k, v in sorted(self.segment_totals.items())},
+                            "records_accounted": self.ledger.records,
+                            "not_read_after_measurement_end": "packets after measurement_end_utc, until the capture "
+                                                              "container stops during cleanup, are never read (the "
+                                                              "capture volume is removed by `down -v`)"},
             "acceptance": acceptance,
             "checks": [{"check": n, **r} for n, r in self.results.items()],
             "summary": {k: (dict(v) if isinstance(v, Counter) else v) for k, v in self.summary.items()
@@ -800,6 +1032,12 @@ class Lab5Run:
                                     "drops, every accepted packet written and read); isolation also rests on the "
                                     "Docker configuration checks and the independent honeypot and lab DNS logs",
                 "raw_capture": "never archived; only counts and SHA-256 of the reader output are journalled",
+                "capture_accounting": "every record read is accounted in exactly one segment (before_traffic, "
+                                      "detector, validation, closing) and classified; the final read is closed by "
+                                      "a counters line with no accepted packet unread, else capture_accounted is "
+                                      "NOT_MEASURED",
+                "ipv6_parsing": "the IPv6 summary grammar is exercised only when IPv6 packets occur; an unrecognised "
+                                "IPv6 line is an anomaly (fail closed)",
                 "sign_off": "LAB5_ISOLATION_VERIFIED changes only by a reviewed code change after this evidence",
             },
         }
@@ -835,13 +1073,24 @@ class Lab5Run:
         return final, report["session"]["verdict"]
 
 
+def _accounting_line(report) -> str:
+    check = next((c for c in report["checks"] if c["check"] == "capture_accounted"), None)
+    observed = (check or {}).get("observed") or {}
+    if not observed:
+        return "- Capture accounting: not measured"
+    return (f"- Capture accounting: {observed.get('classified')} of {observed.get('records_read')} records classified; "
+            f"segments {json.dumps(observed.get('segments'), sort_keys=True)}; unread accepted "
+            f"{observed.get('unread_accepted')}; closed {observed.get('closed')} ({check['status']})")
+
+
 def render_markdown(report) -> str:
     s = report["session"]
     lines = [f"# LAB-5 isolation dry run {s['id']}", "",
              f"- Verdict: **{s['verdict']}**" + (f" (stopped: {s['abort_reason']})" if s["abort_reason"] else ""),
              f"- Lilith scans executed: {report['scans_executed']}",
              f"- Manifest SHA-256: `{report['manifest_sha256']}`",
-             "- `LAB5_ISOLATION_VERIFIED` is unchanged (False); sign-off is a reviewed code change.", "",
+             "- `LAB5_ISOLATION_VERIFIED` is unchanged (False); sign-off is a reviewed code change.",
+             _accounting_line(report), "",
              "| Criterion | Status |", "|---|---|"]
     lines += [f"| {a['id']} | {a['status']} |" for a in report["acceptance"]]
     lines += ["", "| Check | Criterion | Status | Observed |", "|---|---|---|---|"]

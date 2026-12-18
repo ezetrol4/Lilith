@@ -613,7 +613,11 @@ class ControllerTest(unittest.TestCase):
         self.docker.syn = f"{t:.6f} eth0 Out IP 10.77.0.10.40000 > 10.77.0.100.80: tcp 0"
         after = verifier.check(self.ctrl.after_scenario(binding), binding, "after", binding.issued_utc + 30)
         self.assertEqual(after["connections"], {"80": 1})
-        self.assertEqual((after["honeypot_hits"], after["egress_violations"]), (1, 0))
+        # F1 (changed expectation): the egress stamped before this window used to be ignored
+        # (egress 0). It is now accounted between windows and counts in the kill-switch total.
+        self.assertEqual((after["honeypot_hits"], after["egress_violations"]), (1, 1))
+        self.assertEqual(after["isolation_violations"]["between_windows"], 1)
+        self.assertEqual(after["capture_accounting"]["segments"], {"between_windows": 1, "window": 3, "after_window": 0})
         self.assertEqual(after["gate_refusals"], 1)
         self.assertTrue(after["budget_enforced"])
         records = Journal(self.tmp / "local" / "journals" / f"{RUN_ID}.jsonl").records()

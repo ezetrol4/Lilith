@@ -48,7 +48,7 @@ then a snapshot, then Phase B (isolated execution) with the adapter removed whil
      Debian packages (openssl, tcpdump) and `requirements.txt` are installed at build time;
      record their versions. Then shut down and snapshot the VM.
 3. **Isolation dry run (Phase B, LAB-5; no scans):**
-   `python -m validation_lab.controller lab5 --evidence <dir>` (architecture §4.7, §4.8).
+   `python -m validation_lab.controller lab5 --evidence <dir>` (architecture §4.7, §4.8, §4.9).
    - **Host IPv6 prerequisite (operator, per boot):** `sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1`
      before `up`/`lab5`. Docker's lab bridges and veths inherit it; without it they emit IPv6
      Router Solicitations / MLD onto the lab links and LAB-5 fails. The controller only *reads* it
@@ -77,14 +77,27 @@ then a snapshot, then Phase B (isolated execution) with the adapter removed whil
      attributed by interface and direction: received IPv6 is not called harness egress but still
      fails the no-IPv6 check; harness ARP for a gateway is a gateway contact; every packet is
      counted in an address-free class breakdown.
+   - Every captured record is accounted (§4.9, F1): each read must return the earlier records
+     unchanged, every new record lands in one named segment (`before_traffic`, `detector`,
+     `validation`, `closing`) and is classified. The final read is closed by one more counters line
+     (no accepted packet unread); if the capture never quiets, `capture_accounted` is NOT_MEASURED
+     (INCOMPLETE) with the unread count in the report. Packets after that line, until `down -v`,
+     are never read (a declared boundary in `measurement`).
+   - Provenance: every container must run the image ID `prepare` recorded; installed
+     openssl/libssl/tcpdump/libpcap versions (fixed `dpkg-query` listing) and every harness Python
+     distribution vs `requirements.txt` are recorded (`provenance_recorded`, LAB-AC-11);
+     `provenance_sources` separates measured values from the prepare record and lists the
+     operator controls the bundle cannot measure.
    - Copy the bundle off the VM before restoring the snapshot (a restore discards it).
 
    `controller up` / `controller down` remain for manual inspection. The capture is only ever
    read through the fixed unprivileged reader (`docker compose exec -T --user 65534:65534
    egress-capture tcpdump -nn -tt -q -r /capture/raw.pcap`).
 4. **Scans (LAB-6 and later):** refused until LAB-5 sign-off. Each scenario's closing evidence uses
-   the same counters-confirmed capture read (no blind delay); unreliable capture evidence is never
-   sealed and poisons the run. The scenario manifest must be
+   the same counters-confirmed, closed capture read (no blind delay); records between two scenario
+   windows and after a window are accounted and classified; unreliable capture evidence is never
+   sealed and poisons the run. A run-end closing read (the residual after the last scenario) is a
+   LAB-6 prerequisite. The scenario manifest must be
    frozen first (`controller freeze <dir>`, with a `CHANGES.md` entry).
 
 ## Running the offline tests
