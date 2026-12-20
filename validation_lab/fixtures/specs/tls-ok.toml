@@ -1,0 +1,33 @@
+# tls-ok: TLS fixture (certificate tls-ok; expected verify outcome ok).
+[fixture]
+name = "tls-ok"
+kind = "http"
+
+[[listener]]
+port = 443
+cert = "tls-ok"
+expect_verify = "ok"
+min_version = "TLSv1_2"
+
+[[listener]]
+port = 8443
+cert = "tls-ok"
+expect_verify = "ok"
+min_version = "TLSv1_2"
+
+[[vhost]]
+hosts = ["tls-ok.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-ok</title></head><body>tls fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

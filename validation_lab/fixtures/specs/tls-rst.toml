@@ -1,0 +1,24 @@
+# TL-10: http target, nothing listens on 443 (kernel RST)
+[fixture]
+name = "tls-rst"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["tls-rst.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-rst</title></head><body>tls-rst</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

@@ -4,7 +4,7 @@
 
 | Version | Status |
 |---|---|
-| 1.1.x | Release candidate (1.1.0 is not yet released; the Validation Lab release gate is open). Security fixes are made on this line |
+| 1.1.x | Release candidate (1.1.0 is not yet released; the Validation Lab release gate is open: lab isolation verified, scanner validation pending). Security fixes are made on this line |
 | 1.0.x | **Not supported.** Runs on an end-of-life runtime (Django 5.0.4) with known advisories, and lacks the V1.1 SSRF, redaction and default-probe safeguards. Upgrade to 1.1.x |
 
 ## Reporting a Vulnerability
@@ -84,7 +84,7 @@ None of these are provided by Lilith. Reports that depend on an exposed deployme
 - Acceptance of legacy TLS protocols and weak ciphers is not assessed. Certificate verification is never disabled or retried without verification.
 - OWASP Top 10:2025 coverage is partial. Active injection and authentication coverage is lab-only. See the coverage matrix in `docs/roadmap/v1.1-owasp-top10-2025.md`.
 - Historical findings keep the classification rules of the version that created them, such as OWASP 2021 labels and V1.0-era `SECURE` / MEDIUM results. They are not reclassified.
-- The scanners have not yet been validated against real targets in the isolated Validation Lab, which is a mandatory release gate for 1.1.0.
+- The scanners have not yet been validated against real targets in the isolated Validation Lab, which is a mandatory release gate for 1.1.0. The lab's network isolation has been verified in dry runs that ran no scanner; the scanner validation runs are pending.
 
 ## Dependency policy
 

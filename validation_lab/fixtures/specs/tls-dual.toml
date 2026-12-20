@@ -1,0 +1,29 @@
+# tls-dual: TLS fixture (certificate tls-legacy; expected verify outcome ok).
+[fixture]
+name = "tls-dual"
+kind = "http"
+
+[[listener]]
+port = 443
+cert = "tls-legacy"
+expect_verify = "ok"
+min_version = "TLSv1"
+max_version = "TLSv1_2"
+ciphers = "DEFAULT@SECLEVEL=0"
+
+[[vhost]]
+hosts = ["tls-dual.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-dual</title></head><body>tls fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

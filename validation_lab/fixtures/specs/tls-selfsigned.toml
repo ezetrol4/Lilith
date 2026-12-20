@@ -1,0 +1,26 @@
+# tls-selfsigned: TLS fixture (certificate tls-selfsigned; expected verify outcome self_signed).
+[fixture]
+name = "tls-selfsigned"
+kind = "http"
+
+[[listener]]
+port = 443
+cert = "tls-selfsigned"
+expect_verify = "self_signed"
+
+[[vhost]]
+hosts = ["tls-selfsigned.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-selfsigned</title></head><body>tls fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

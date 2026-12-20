@@ -1,0 +1,29 @@
+# tls-legacy10: TLS fixture (certificate tls-legacy; expected verify outcome protocol_rejected).
+[fixture]
+name = "tls-legacy10"
+kind = "http"
+
+[[listener]]
+port = 443
+cert = "tls-legacy"
+expect_verify = "protocol_rejected"
+min_version = "TLSv1"
+max_version = "TLSv1"
+ciphers = "DEFAULT@SECLEVEL=0"
+
+[[vhost]]
+hosts = ["tls-legacy10.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-legacy10</title></head><body>tls fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

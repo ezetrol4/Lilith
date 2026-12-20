@@ -1,0 +1,16 @@
+# SS-07: an allowlisted second origin; cms must not follow a redirect here.
+[fixture]
+name = "other-origin"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["other.lab.test", "*"]
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>WordPress</title></head><body>wp-login</body></html>"

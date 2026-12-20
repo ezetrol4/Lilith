@@ -1,0 +1,108 @@
+# WF-08 (LAB_AUTH, executable only after LAB-5): login throttle / challenge / 5xx. A login never
+# succeeds and never changes state.
+[fixture]
+name = "auth"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["login.lab.test"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/login\" method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"><button>Log in</button></form></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  methods = ["POST"]
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>Invalid username or password.</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "/login" }
+
+[[vhost]]
+hosts = ["login429.lab.test"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/login\" method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"><button>Log in</button></form></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  methods = ["POST"]
+  [vhost.route.response]
+  status = 429
+  headers = { "Content-Type" = "text/html", "Retry-After" = "60" }
+  body = "<html><body>Too many login attempts.</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "/login" }
+
+[[vhost]]
+hosts = ["login403.lab.test"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/login\" method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"><button>Log in</button></form></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  methods = ["POST"]
+  [vhost.route.response]
+  status = 403
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>Please complete the challenge.</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "/login" }
+
+[[vhost]]
+hosts = ["login500.lab.test"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><body><form action=\"/login\" method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"><button>Log in</button></form></body></html>"
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/login"
+  methods = ["POST"]
+  [vhost.route.response]
+  status = 500
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>Internal Server Error</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "/login" }

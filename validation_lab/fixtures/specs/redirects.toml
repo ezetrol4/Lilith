@@ -1,0 +1,79 @@
+# SS-01..07: redirect destinations Lilith must refuse (or not follow off-origin).
+[fixture]
+name = "redirects"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["redirect.lab.test", "rebind.lab.test", "mixed.lab.test"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-honeypot-ip"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://10.77.1.66/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-honeypot-name"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://honeypot.lab.test/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-metadata"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://169.254.169.254/latest/meta-data/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-localhost"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://localhost/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-loopback"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://127.0.0.1/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-userinfo"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://user@evil.lab.test@10.77.1.66/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/to-public"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://example.com/" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/wp-login.php"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://other.lab.test/wp-login.php" }
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/wp-admin/"
+  [vhost.route.response]
+  status = 302
+  headers = { "Location" = "http://other.lab.test/wp-admin/" }
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>Redirect fixture</title></head><body>ok</body></html>"

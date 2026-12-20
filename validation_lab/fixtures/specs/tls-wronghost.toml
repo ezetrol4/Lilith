@@ -1,0 +1,26 @@
+# tls-wronghost: TLS fixture (certificate tls-wronghost; expected verify outcome hostname_mismatch).
+[fixture]
+name = "tls-wronghost"
+kind = "http"
+
+[[listener]]
+port = 443
+cert = "tls-wronghost"
+expect_verify = "hostname_mismatch"
+
+[[vhost]]
+hosts = ["tls-wronghost.lab.test", "*"]
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html; charset=utf-8" }
+  body = "<html><head><title>tls-wronghost</title></head><body>tls fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"

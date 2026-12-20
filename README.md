@@ -19,7 +19,7 @@ Lilith is an open-source web security assessment framework for authorized securi
 
 `Version 1.1.0 (release candidate — not released)` · `Python 3.15.2` · `Django 6.1.3` · `License: MIT`
 
-> **Release status.** 1.1.0 is a release candidate, not a published release. The **Validation Lab** is a mandatory release gate and has not been run yet: the scanners have been verified only by the network-isolated automated test suite, not against real lab targets. Lilith is **not production-ready**, has not had a third-party security audit, and does **not** provide full OWASP Top 10 coverage. See [CHANGELOG.md](CHANGELOG.md).
+> **Release status.** 1.1.0 is a release candidate, not a published release. The **Validation Lab** is a mandatory release gate and is not complete. Its isolated infrastructure has been built and its network isolation verified, in two independently reviewed dry runs with no Lilith scanner. The scanners themselves have not been validated against lab targets yet: they have been verified only by the network-isolated automated test suite. Lilith is **not production-ready**, has not had a third-party security audit, and does **not** provide full OWASP Top 10 coverage. See [CHANGELOG.md](CHANGELOG.md).
 
 <sub>V1.0.0 (historical): Python 3.12 · Django 5.0.4 · 185 tests.</sub>
 
@@ -239,6 +239,8 @@ These screenshots show the V1.0 dashboard and V1.0 result semantics. Release scr
 ├── SECURITY.md
 ├── LICENSE
 ├── docs/roadmap/       (OWASP 2025 coverage matrix, release-readiness review)
+├── docs/validation-lab/ (Validation Lab architecture and evidence record)
+├── validation_lab/     (Validation Lab harness, fixtures and controller; test-only, outside the Django project)
 ├── static/css/lilith.css
 ├── templates/base.html
 └── ZafiyetTaramasi/
@@ -271,7 +273,7 @@ Lilith has not undergone a formal third-party security audit. Treat it as an ope
 ## Known limitations
 
 **Release and validation**
-- The **Validation Lab has not been run**. All verification so far is the network-isolated, mocked test suite; real-target accuracy is unverified.
+- The **Validation Lab is not complete**. Its network isolation has been verified (stages LAB-1 … LAB-5), but no scanner has run against lab targets yet (LAB-6 … LAB-8). All scanner verification so far is the network-isolated, mocked test suite; real-target accuracy is unverified.
 - Not production-ready; no remote or multi-user deployment; no authentication, user accounts or report export.
 
 **Coverage**
@@ -304,11 +306,13 @@ python ZafiyetTaramasi/manage.py makemigrations --check --dry-run
 python ZafiyetTaramasi/manage.py test Tarama
 ```
 
-The suite contains **606** automated tests. It blocks all real network access (DNS and sockets) and mocks timing, so it is deterministic and runs offline. It covers scanner regressions and false-positive cases, the finding contract, OWASP 2025 mapping, SSRF enforcement on every connection, evidence and URL redaction, soft-404 baselines, response semantics, the default active-probe and authentication boundaries, TLS and DNS classification, secure settings and host validation, API contracts, and failure isolation. A `RuntimeError: db_connection_string_xyz_secret` traceback in the output is the expected log of a failure-isolation test.
+The suite contains **612** automated tests. It blocks all real network access (DNS and sockets) and mocks timing, so it is deterministic and runs offline. It covers scanner regressions and false-positive cases, the finding contract, OWASP 2025 mapping, SSRF enforcement on every connection, evidence and URL redaction, soft-404 baselines, response semantics, the default active-probe and authentication boundaries, TLS and DNS classification, secure settings and host validation, API contracts, and failure isolation. A `RuntimeError: db_connection_string_xyz_secret` traceback in the output is the expected log of a failure-isolation test.
+
+The Validation Lab harness has its own offline suite (316 tests: `python -m unittest discover -s validation_lab/tests -t .` from the repository root). It is not part of `manage.py test`.
 
 ## Roadmap
 
-- **1.1.0 release gates:** Validation Lab build and run (mandatory), `pip-audit` re-run, sign-off on the `check --deploy` HTTPS warnings, merge to `main`, tags.
+- **1.1.0 release gates:** Validation Lab scanner validation runs (mandatory; LAB-6 … LAB-8, after the completed isolation stages LAB-1 … LAB-5), `pip-audit` re-run, sign-off on the `check --deploy` HTTPS warnings, merge to `main`, tags.
 - **After 1.1.0:** scanner accuracy refinements, per-version TLS enumeration, UI/accessibility polish, optional report export.
 
 No dates are promised, and none of this changes 1.1.0's scope.

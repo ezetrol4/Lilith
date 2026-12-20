@@ -1,0 +1,6 @@
+# Host-local lab state: never committed.
+.local/
+evidence/
+certs/
+*.pcap
+*.pcapng

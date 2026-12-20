@@ -9634,3 +9634,123 @@ class VersionMetadataTest(TestCase):
         major_minor = '.'.join(LILITH_VERSION.split('.')[:2])
         security = (_REPO_ROOT / 'SECURITY.md').read_text(encoding='utf-8')
         self.assertIn(f'{major_minor}.x', security)
+
+
+class ValidationLabSeparationTest(TestCase):
+    """LAB-2: the Validation Lab harness (`validation_lab/`, repository root) is a test-only
+    boundary. Production never imports it, never rebinds the policy names it wraps, and no
+    setting, environment variable or API/route can activate lab networking. The tests also pin
+    the seam the harness relies on: every address verdict flows through
+    `ssrf_guard.is_blocked_ip`, and safe_http / safe_socket use ssrf_guard's own functions."""
+
+    _PROJECT_DIR = pathlib.Path(__file__).resolve().parent.parent
+    _POLICY_NAMES = ('is_blocked_ip', 'check_url_target', 'validate_url', 'validate_address',
+                     'resolve_and_validate_host')
+    _ACTIVATION_FILES = (
+        'manage.py', 'ZafiyetTaramasi/settings.py', 'ZafiyetTaramasi/security_defaults.py',
+        'ZafiyetTaramasi/urls.py', 'ZafiyetTaramasi/wsgi.py', 'ZafiyetTaramasi/asgi.py',
+        'Tarama/urls.py', 'Tarama/views.py', 'Tarama/apps.py', 'Tarama/checks.py',
+        'Tarama/services/orchestrator.py', 'Tarama/services/scan_runner.py',
+        'Tarama/services/ssrf_guard.py', 'Tarama/services/safe_http.py', 'Tarama/services/safe_socket.py',
+    )
+
+    def _production_sources(self):
+        for path in sorted(self._PROJECT_DIR.rglob('*.py')):
+            rel = path.relative_to(self._PROJECT_DIR).as_posix()
+            if rel == 'Tarama/tests.py' or '/migrations/' in rel:
+                continue
+            yield rel, path.read_text(encoding='utf-8')
+
+    def test_harness_lives_outside_the_django_project(self):
+        repo = self._PROJECT_DIR.parent
+        self.assertTrue((repo / 'validation_lab' / 'harness' / 'scope.py').is_file())
+        self.assertFalse(any(self._PROJECT_DIR.rglob('validation_lab')))
+        import sys
+        self.assertNotIn('validation_lab', sys.modules)       # the Django test run never loads it
+
+    def test_production_never_imports_or_names_the_harness(self):
+        for rel, source in self._production_sources():
+            with self.subTest(file=rel):
+                self.assertNotIn('validation_lab', source)
+                self.assertNotIn('LabNetworkScope', source)
+
+    def test_production_never_rebinds_policy_names(self):
+        names = '|'.join(self._POLICY_NAMES)
+        rebinding = _re.compile(
+            rf'\b(?:{names})\s*=(?!=)'                                  # name = ... (also attr.name =)
+            rf'|setattr\s*\([^)]*[\'"](?:{names}|connect|connect_ex|sendto|sendmsg)[\'"]'
+            r'|socket\s*\.\s*socket\s*\.\s*\w+\s*=(?!=)'
+            r'|\bpatch(?:\.object)?\s*\(')
+        for rel, source in self._production_sources():
+            with self.subTest(file=rel):
+                self.assertIsNone(rebinding.search(source))
+                code = _code_tokens_only(source)
+                defs = _re.findall(r'\bdef (?:%s)\b' % names, code)
+                if rel != 'Tarama/services/ssrf_guard.py':
+                    self.assertEqual(defs, [])
+
+    def test_address_verdicts_flow_through_is_blocked_ip(self):
+        classification = _re.compile(r'\.\s*is_(?:private|global|loopback|link_local|reserved|'
+                                     r'multicast|unspecified|site_local)\b')
+        for rel, source in self._production_sources():
+            if rel == 'Tarama/services/ssrf_guard.py':
+                continue
+            with self.subTest(file=rel):
+                self.assertIsNone(classification.search(_code_tokens_only(source)))
+
+        from .services import safe_http, safe_socket, ssrf_guard
+        # safe_http / safe_socket must keep calling ssrf_guard's own functions (the lab seam).
+        self.assertIs(safe_http.check_url_target, ssrf_guard.check_url_target)
+        self.assertIs(safe_http.validate_url, ssrf_guard.validate_url)
+        self.assertIs(safe_http.resolve_and_validate_host, ssrf_guard.resolve_and_validate_host)
+        self.assertIs(safe_socket.resolve_and_validate_host, ssrf_guard.resolve_and_validate_host)
+        self.assertIs(safe_socket.validate_address, ssrf_guard.validate_address)
+        chains = [
+            (ssrf_guard.check_url_target, {'is_blocked_ip'}),
+            (ssrf_guard.resolve_and_validate_host, {'is_blocked_ip'}),
+            (ssrf_guard.validate_address, {'is_blocked_ip'}),
+            (ssrf_guard.validate_url, {'check_url_target', 'resolve_and_validate_host'}),
+            (safe_http.SafeSession._check, {'check_url_target'}),
+            (safe_http.SafeSession.request, {'_check'}),
+            (safe_http.SSRFGuardAdapter.send, {'validate_url'}),
+            (safe_http._PinnedConnectionMixin._new_conn, {'resolve_and_validate_host'}),
+            (safe_socket.resolve_public_addresses, {'resolve_and_validate_host'}),
+            (safe_socket.check_public_address, {'validate_address'}),
+            (safe_socket.connect_validated, {'resolve_public_addresses', 'create_connection'}),
+        ]
+        for fn, names in chains:
+            with self.subTest(fn=fn.__qualname__):
+                self.assertLessEqual(names, set(fn.__code__.co_names))
+
+    def test_no_lab_activation_through_settings_environment_or_routes(self):
+        from django.conf import settings
+        from django.urls import get_resolver
+        self.assertFalse([app for app in settings.INSTALLED_APPS if 'lab' in app.lower()])
+        self.assertFalse([name for name in dir(settings) if 'LAB' in name or 'PRIVATE_NETWORK' in name])
+        marker = _re.compile(r'validation_lab|\blab\b|\bLAB_\w+|LAB_MODE|ALLOW_PRIVATE', _re.IGNORECASE)
+        for rel in self._ACTIVATION_FILES:
+            with self.subTest(file=rel):
+                source = (self._PROJECT_DIR / rel).read_text(encoding='utf-8')
+                self.assertIsNone(marker.search(source))
+        env_reads = set()
+        for rel, source in self._production_sources():
+            env_reads |= set(_re.findall(r'os\.environ\.get\(\s*[\'"](\w+)[\'"]', source))
+            env_reads |= set(_re.findall(r'os\.environ\[\s*[\'"](\w+)[\'"]', source))
+            env_reads |= set(_re.findall(r'getenv\(\s*[\'"](\w+)[\'"]', source))
+        self.assertEqual(env_reads, {'DJANGO_SECRET_KEY', 'DJANGO_DEBUG', 'DJANGO_ALLOWED_HOSTS'})
+        for rel in ('Tarama/services/ssrf_guard.py', 'Tarama/services/safe_http.py',
+                    'Tarama/services/safe_socket.py'):
+            code = _code_tokens_only((self._PROJECT_DIR / rel).read_text(encoding='utf-8'))
+            with self.subTest(file=rel):
+                for token in ('environ', 'getenv', 'django', 'settings'):
+                    self.assertNotIn(token, code)
+        routes = [str(p.pattern) for p in get_resolver().url_patterns]
+        self.assertFalse([r for r in routes if 'lab' in r.lower()])
+
+    def test_lab_addresses_stay_blocked_in_production(self):
+        import ipaddress
+        for value in ('10.77.0.10', '10.77.0.2', '10.77.1.99', '172.16.0.10', '192.168.0.10'):
+            with self.subTest(ip=value):
+                self.assertTrue(is_blocked_ip(ipaddress.ip_address(value)))
+                with self.assertRaises(SSRFError):
+                    validate_url(f'http://{value}/')

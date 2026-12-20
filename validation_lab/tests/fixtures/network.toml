@@ -1,0 +1,53 @@
+# Test fixture: network section of a lab manifest (LAB-2). Addresses are illustrative; the
+# safety tests never open a real connection or resolve a real name.
+manifest_version = "0.1.0"
+
+[network]
+lab_subnet = "10.77.0.0/24"
+forbidden_subnet = "10.77.1.0/24"
+lab_gateway = "10.77.0.1"
+forbidden_gateway = "10.77.1.1"
+lab_dns = "10.77.0.2"
+
+[[target]]
+id = "fixture-web"
+ipv4 = "10.77.0.10"
+kind = "MISCONFIGURED"
+provenance = "FIXTURE"
+hostnames = ["fixture.lab.test"]
+raw = { tcp = [22] }
+
+  [[target.origin]]
+  url = "http://fixture.lab.test:80"
+  paths = ["/app/", "/static/"]
+
+  [[target.origin]]
+  url = "https://fixture.lab.test:443"
+  paths = ["/"]
+
+[[target]]
+id = "second-web"
+ipv4 = "10.77.0.11"
+kind = "SAFE"
+provenance = "THIRD_PARTY"
+hostnames = ["second.lab.test"]
+
+  [[target.origin]]
+  url = "http://second.lab.test:8080"
+  paths = ["/"]
+
+[[target]]
+id = "dns-auth"
+ipv4 = "10.77.0.53"
+kind = "EDGE"
+provenance = "FIXTURE"
+hostnames = ["ns1.lab.test"]
+raw = { tcp = [53], udp = [53] }
+
+  [[target.origin]]
+  url = "http://ns1.lab.test:80"
+  paths = ["/"]
+
+[[honeypot]]
+id = "honeypot-forbidden"
+ipv4 = "10.77.1.99"

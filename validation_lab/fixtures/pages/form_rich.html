@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Form-rich fixture</title></head>
+<body>
+<h1>Form-rich fixture (DB-01)</h1>
+<form id="search" action="/search" method="get"><input name="q" type="text"><button>Search</button></form>
+<form id="comment" action="/comment" method="post"><textarea name="text"></textarea><input name="author"><button>Post</button></form>
+<form id="login" action="/login" method="post"><input name="username" autocomplete="username"><input name="password" type="password" autocomplete="current-password"><button>Log in</button></form>
+<p><a href="/items?id=1&amp;sort=asc">Items</a> <a href="/api/items.json">API</a></p>
+<div id="stored">No comments yet.</div>
+<div id="out"></div>
+<script>document.getElementById("out").innerHTML = decodeURIComponent(location.hash.slice(1));</script>
+</body></html>

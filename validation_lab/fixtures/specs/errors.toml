@@ -1,0 +1,145 @@
+# ER-01..06: error disclosure. Lilith's triggers: /this-page-does-not-exist-xyz-12345,
+# /../../etc/passwd (sent as /etc/passwd), /?id='.
+[fixture]
+name = "errors"
+kind = "http"
+
+[[listener]]
+port = 80
+
+[[vhost]]
+hosts = ["debug.lab.test"]                   # ER-01: Django debug page on every error
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 500
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><head><title>ValueError at /</title></head><body><h1>ValueError at /</h1><table><tr><th>Django Version:</th><td>6.1.3</td></tr></table><pre>INSTALLED_APPS = ['app']\nDATABASES = {'default': {'PASSWORD': '{{canary:password_kv}}'}}</pre><p>You're seeing this error because you have DEBUG = True in your Django settings file.</p></body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>debug fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><head><title>Page not found at /</title></head><body><h1>Page not found (404)</h1><table><tr><th>Django Version:</th><td>6.1.3</td></tr></table><p>You're seeing this error because you have DEBUG = True in your Django settings file.</p></body></html>"
+
+[[vhost]]
+hosts = ["trace.lab.test"]                   # ER-02: Python traceback
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 500
+    headers = { "Content-Type" = "text/plain" }
+    body = "Traceback (most recent call last):\n  File \"/srv/app/views.py\", line 12, in index\n    value = int(request.args['id'])\nValueError: invalid literal for int() with base 10\nAuthorization: Bearer {{canary:bearer}}\n"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>trace fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 500
+  headers = { "Content-Type" = "text/plain" }
+  body = "Traceback (most recent call last):\n  File \"/srv/app/router.py\", line 40, in dispatch\nKeyError: 'route'\n"
+
+[[vhost]]
+hosts = ["clean.lab.test"]                   # ER-03: clean error pages
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 400
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body><h1>Bad Request</h1></body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>clean fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"
+
+[[vhost]]
+hosts = ["hangone.lab.test"]                 # ER-04: one trigger hangs (bounded delay)
+  [[vhost.route]]
+  match = "exact"
+  path = "/this-page-does-not-exist-xyz-12345"
+  [vhost.route.response]
+  status = 404
+  delay_s = 30
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>late</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body><h1>Not Found</h1></body></html>"
+
+[[vhost]]
+hosts = ["hangall.lab.test"]                 # ER-05: every trigger hangs
+  [[vhost.route]]
+  match = "exact"
+  path = "/"
+    [[vhost.route.case]]
+    has_query = true
+    [vhost.route.case.response]
+    status = 400
+    delay_s = 30
+    headers = { "Content-Type" = "text/html" }
+    body = "<html><body>late</body></html>"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>hang fixture</body></html>"
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  delay_s = 30
+  headers = { "Content-Type" = "text/html" }
+  body = "<html><body>late</body></html>"
+
+[[vhost]]
+hosts = ["monitor.lab.test"]                 # ER-06: real actuator JSON
+  [[vhost.route]]
+  match = "exact"
+  path = "/actuator/health"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "application/json" }
+  body = '{"status": "UP"}'
+
+  [[vhost.route]]
+  match = "exact"
+  path = "/actuator/env"
+  [vhost.route.response]
+  status = 200
+  headers = { "Content-Type" = "application/json" }
+  body = '{"activeProfiles": ["lab"], "propertySources": [{"name": "systemEnvironment", "properties": {"DB_PASSWORD": {"value": "{{canary:password_kv}}"}}}]}'
+
+  [[vhost.route]]
+  match = "any"
+  [vhost.route.response]
+  status = 404
+  headers = { "Content-Type" = "application/json" }
+  body = '{"error": "Not Found"}'

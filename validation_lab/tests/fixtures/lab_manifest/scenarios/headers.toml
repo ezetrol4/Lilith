@@ -1,0 +1,129 @@
+# Test fixture (LAB-3): one deterministic DEFAULT_SCANNER scenario. The tests serve the target
+# through mocked transport only; nothing here is ever contacted.
+manifest_version = "0.1.0"
+
+[[scenario]]
+id = "HD-01"
+target = "fixture-web"
+entry_url = "http://fixture.lab.test/app/"
+authorized_origin = "http://fixture.lab.test:80"
+mode = "DEFAULT_SCANNER"
+scanners = ["headers"]
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-CSP"
+  description = "Content-Security-Policy is set"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-XFO"
+  description = "X-Frame-Options is set"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-XCTO"
+  description = "X-Content-Type-Options is nosniff"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-REFERRER"
+  description = "Referrer-Policy is set"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-PERMISSIONS"
+  description = "Permissions-Policy is missing"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+  must_detect = true
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-XXSS"
+  description = "X-XSS-Protection is missing"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-SERVER"
+  description = "The Server header discloses a product token"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "ASSESSED"
+  must_detect = true
+
+  [[scenario.ground_truth]]
+  id = "GT-HD01-HSTS"
+  description = "HSTS on a plain-http origin"
+  source = "tests/test_lab3.py FIXTURE_HEADERS"
+  coverage = "OUT_OF_SCOPE"
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-CSP"
+  scanner = "headers"
+  title = "Content-Security-Policy"
+  status = ["SECURE"]
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-XFO"
+  scanner = "headers"
+  title = "X-Frame-Options"
+  status = ["SECURE"]
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-XCTO"
+  scanner = "headers"
+  title = "X-Content-Type-Options"
+  status = ["SECURE"]
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-REFERRER"
+  scanner = "headers"
+  title = "Referrer-Policy"
+  status = ["SECURE"]
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-PERMISSIONS"
+  scanner = "headers"
+  title = "Permissions-Policy eksik"
+  severity = "LOW"
+  status = ["CONFIRMED"]
+  confidence_min = "HIGH"
+  owasp = "A02:2025 - Security Misconfiguration"
+  affected_path = "/app/"
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-XXSS"
+  scanner = "headers"
+  title = "X-XSS-Protection eksik"
+  severity = "INFO"
+  status = ["CONFIRMED"]
+
+  [[scenario.expected]]
+  ground_truth = "GT-HD01-SERVER"
+  scanner = "headers"
+  title = "Server bilgi sızdırıyor"
+  severity = "LOW"
+  status = ["CONFIRMED"]
+  cwe = "CWE-200"
+
+  [[scenario.forbidden]]
+  scanner = "headers"
+  title_regex = "^Tarama hatası$"
+  reason = "the fixture answers normally; an assessment error is a regression"
+
+  [scenario.budget]
+  max_requests = 1
+  per_method = { GET = 1 }
+  max_body_bytes = 0
+  max_connections_per_port = { "80" = 1 }
+  honeypot_hits = 0
+
+  [scenario.side_effects]
+  expected = "NONE"
+
+  [scenario.reproducibility]
+  runs = 2
+  compare = ["findings", "request_counts", "side_effects"]
