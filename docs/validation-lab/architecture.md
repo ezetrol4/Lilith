@@ -533,7 +533,7 @@ Both remain "empirical note" items: **neither T2 nor T3 was directly tested**, i
 
 ### 4.9 Independently reviewed LAB-5 runs of `9367f72` (historical evidence) and evidence-quality hardening (committed `53809f9`; its VM runs and the sign-off are in §4.10)
 
-**Historical validation evidence: `9367f72` on the Phase B VM.** The three bundles were reviewed read-only and independently (2026-12-19). They were extracted into isolated directories and nothing was executed; a stand-alone verifier, which imports nothing from the repository, recomputed every hash, the journal chain and the provenance. The bundles stay outside the repository in `D:\Lilith-Evidence` and are not modified or committed.
+**Historical validation evidence: `9367f72` on the Phase B VM.** The three bundles were reviewed read-only and independently (2026-12-19). They were extracted into isolated directories and nothing was executed; a stand-alone verifier, which imports nothing from the repository, recomputed every hash, the journal chain and the provenance. The bundles stay in the off-repository evidence store and are not modified or committed.
 
 | Run | Session | Archive SHA-256 | Verdict | Notes |
 |---|---|---|---|---|
@@ -635,7 +635,7 @@ All six steps are done; see §4.10.
 
 **Scope of the approval.** Infrastructure isolation of the lab, as built from commit `53809f9b213ebba38c0d9afdc3848c92858cf267` and run on the dedicated Phase B VM (Ubuntu kernel 6.8.0-155-generic, Docker Engine 29.10.2, Compose 5.8.1). This covers the Docker configuration checks, the harness's own isolation view, the three detectors, fixture conformance, complete capture accounting, runtime provenance and cleanup. **It says nothing about scanner detection accuracy**: no Lilith scanner ran (`scans_executed` 0 in every bundle). Scanner validation starts in LAB-6.
 
-**Evidence** (outside the repository in `D:\Lilith-Evidence`; not modified, not committed; older LAB-5 bundles are not part of this approval):
+**Evidence** (in the off-repository evidence store; not modified, not committed; older LAB-5 bundles are not part of this approval):
 
 | Run | Session | Archive SHA-256 | Verdict |
 |---|---|---|---|

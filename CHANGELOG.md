@@ -7,8 +7,10 @@ All notable changes to Lilith are recorded here. The format follows
 ## [1.1.0] — Unreleased (release candidate)
 
 **Not released yet.** The 1.1.0 release still has open gates. The **Validation Lab** is mandatory
-and has not been built or run yet. The `pip-audit` re-run on the release candidate, sign-off on the
-`check --deploy` HTTPS warnings, the merge to `main` and the `v1.1.0` tag are also open.
+and not complete. Its infrastructure is built and its network isolation is verified (LAB-1 …
+LAB-5), but no scanner has been validated in the lab yet (LAB-6 … LAB-8). The `pip-audit` re-run
+on the release candidate, sign-off on the `check --deploy` HTTPS warnings, the merge to `main` and
+the `v1.1.0` tag are also open.
 See [Remaining release gates](#remaining-release-gates).
 
 V1.1 is an accuracy and safety release. It does not add scanner categories, payload families or
@@ -48,7 +50,7 @@ of the same target. Read **Changed** before you compare results.
   dashboard.
 - **Documentation (R10 / N11).** This changelog, an updated README and SECURITY.md, and a
   corrected OWASP Top 10:2025 coverage matrix.
-- **Tests:** 185 (V1.0.0) → **606**. The suite is network-isolated and deterministic.
+- **Tests:** 185 (V1.0.0) → **612**. The suite is network-isolated and deterministic.
 
 ### Changed
 
@@ -136,8 +138,9 @@ of the same target. Read **Changed** before you compare results.
 
 ### Known limitations
 
-- **Validation Lab pending.** The scanners have only been verified against mocked, network-isolated
-  tests. No isolated lab run has validated them against real targets yet.
+- **Scanner validation pending.** The Validation Lab's network isolation has been verified, but no
+  scanner has run against lab targets yet. The scanners have only been verified against mocked,
+  network-isolated tests.
 - Active injection and authentication coverage is **lab-only**. In default scans, A05 coverage is
   limited to static DOM-XSS analysis, and A07 to passive login checks and unauthenticated Redis.
 - Acceptance of legacy TLS protocols and weak ciphers is not assessed.
@@ -157,8 +160,13 @@ of the same target. Read **Changed** before you compare results.
 
 ### Remaining release gates
 
-1. **Validation Lab** (mandatory; it must not be skipped): isolated network, a code-only network
-   policy, an expected-results manifest, zero egress and zero default-mode side effects.
+1. **Validation Lab** (mandatory; it must not be skipped).
+   - Done (LAB-1 … LAB-5): design, the test-only network boundary, the manifest / runner / report
+     tooling, fixtures and controller, and the isolation dry run. Infrastructure isolation is approved;
+     no scanner ran.
+   - Remaining: scenario runs against the lab fixtures (LAB-6), pinned third-party targets (LAB-7)
+     and the release-candidate run (LAB-8). They need every expected result matched, zero egress,
+     zero default-mode side effects and an archived evidence bundle.
 2. Re-run `pip-audit` on the release candidate, and sign off on the `check --deploy` HTTPS warnings
    (W004, W008, W012, W016).
 3. Merge to `main` by PR, then tag `v1.1.0` and the retroactive `v1.0.0`.
