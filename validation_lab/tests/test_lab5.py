@@ -821,6 +821,30 @@ class Lab5Base(NoNetworkCase):
 
 class Lab5RunTest(Lab5Base):
 
+    def assert_sign_off_reported(self, value):
+        with mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", value):
+            run, report, status = self.run_lab5()
+            self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, value)            # the dry run did not change it
+        expected = value is True
+        self.assertIs(report["lab5_isolation_verified_constant"], expected)
+        self.assertEqual(report["session"]["verdict"], "PASS")                # the verdict does not depend on it
+        self.assertEqual(report["scans_executed"], 0)
+        markdown = lab5_mod.render_markdown(report)
+        lines = [line for line in markdown.splitlines() if "LAB5_ISOLATION_VERIFIED" in line]
+        self.assertEqual(len(lines), 2, lines)                                   # the sign-off line + the sign_off note
+        self.assertTrue(lines[0].startswith(f"- `LAB5_ISOLATION_VERIFIED`: {expected} ("), lines[0])
+        self.assertNotIn(str(not expected), lines[0])
+        self.assertNotIn("unchanged (False)", markdown)
+
+    def test_report_records_the_sign_off_constant_when_true(self):
+        self.assert_sign_off_reported(True)
+
+    def test_report_records_the_sign_off_constant_when_false(self):
+        self.assert_sign_off_reported(False)
+
+    def test_report_records_only_a_literal_true_as_signed_off(self):
+        self.assert_sign_off_reported(1)                                         # truthy but not True: not a sign-off
+
     def test_healthy_lab_passes_without_any_scan(self):
         run, report, status = self.run_lab5()
         self.assertEqual(report["session"]["verdict"], "PASS", [n for n, s in status.items() if s != "PASS"])
@@ -828,7 +852,7 @@ class Lab5RunTest(Lab5Base):
         self.assertEqual([a["status"] for a in report["acceptance"]], ["PASS"] * 5)
         self.assertEqual([a["id"] for a in report["acceptance"]],
                          ["LAB-AC-1", "LAB-AC-2", "LAB-AC-3", "LAB-AC-11", "LAB-AC-13"])
-        self.assertEqual((report["scans_executed"], report["lab5_isolation_verified_constant"]), (0, False))
+        self.assertEqual((report["scans_executed"], report["lab5_isolation_verified_constant"]), (0, True))
         self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, True)       # the recorded approval; the dry run never sets it
         # The harness ran only the probes and the seam tests, in order, after isolation was verified.
         self.assertEqual([c[4] if c[:4] == lab5_mod.PROBE else "seam" for c in self.docker.harness_commands],
@@ -1203,6 +1227,10 @@ class Lab5SafetyInvariantTest(NoNetworkCase):
                 assigned = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets
                             if isinstance(t, ast.Name)}
                 self.assertNotIn("LAB5_ISOLATION_VERIFIED", assigned)
+                # Nor indirectly: no setattr/globals/vars, no name string to rebind it by.
+                self.assertFalse({"setattr", "globals", "vars"} & names)
+                self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Constant)
+                                  and n.value == "LAB5_ISOLATION_VERIFIED"])
         controller = lab_mod.Controller(_manifest(), FakeDocker(tempfile.mkdtemp()), local_dir=tempfile.mkdtemp())
         with mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", False), self.assertRaises(lab_mod.ControllerRefused):
             controller.refuse_scans()

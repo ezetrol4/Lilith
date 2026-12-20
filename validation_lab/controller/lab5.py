@@ -3,7 +3,8 @@
     python -m validation_lab.controller lab5 --evidence <dir>
 
 Runs only on the dedicated Ubuntu VM in Phase B. It never runs a Lilith scanner and never opens a
-scan run (`start_run` stays refused; `LAB5_ISOLATION_VERIFIED` stays False and is not touched).
+scan run: it never calls `start_run` and never assigns `LAB5_ISOLATION_VERIFIED`. The report records
+the constant's value as it found it (True since the LAB-5 sign-off, architecture §4.10).
 It sends no traffic outside the lab networks and changes no container boundary. All control goes
 through the Docker API (`DockerCLI`'s argv allowlist); the capture is read only through the fixed
 unprivileged offline reader.
@@ -398,6 +399,8 @@ class Lab5Run:
         self.prepared_images = dict(prepared_images) if isinstance(prepared_images, dict) else \
             dict((self.provenance.get("images") or {}).get("prepared") or {})
         self.expected_pins = dict(expected_pins) if isinstance(expected_pins, dict) and expected_pins else None
+        # The sign-off constant in force for this run: read once, reported, never assigned.
+        self.isolation_verified = lab_mod.LAB5_ISOLATION_VERIFIED is True
         self.ledger = capture_mod.Ledger()
         self.segment_totals = Counter()
         self.harness_distributions = None
@@ -1005,7 +1008,7 @@ class Lab5Run:
                         "verdict": self.verdict(), "abort_reason": self.abort_reason,
                         "evidence_integrity_failure": self.integrity_failure},
             "scans_executed": 0,
-            "lab5_isolation_verified_constant": False,
+            "lab5_isolation_verified_constant": self.isolation_verified,
             "manifest_sha256": self.manifest.digest,
             "provenance": self.provenance,
             "runtime_provenance": self.runtime_provenance,
@@ -1083,13 +1086,21 @@ def _accounting_line(report) -> str:
             f"{observed.get('unread_accepted')}; closed {observed.get('closed')} ({check['status']})")
 
 
+def _sign_off_line(report) -> str:
+    if report["lab5_isolation_verified_constant"] is True:
+        return ("- `LAB5_ISOLATION_VERIFIED`: True (LAB-5 sign-off recorded by a reviewed code change); "
+                "this dry run does not change it.")
+    return ("- `LAB5_ISOLATION_VERIFIED`: False (no LAB-5 sign-off; sign-off is a reviewed code change); "
+            "this dry run does not change it.")
+
+
 def render_markdown(report) -> str:
     s = report["session"]
     lines = [f"# LAB-5 isolation dry run {s['id']}", "",
              f"- Verdict: **{s['verdict']}**" + (f" (stopped: {s['abort_reason']})" if s["abort_reason"] else ""),
              f"- Lilith scans executed: {report['scans_executed']}",
              f"- Manifest SHA-256: `{report['manifest_sha256']}`",
-             "- `LAB5_ISOLATION_VERIFIED` is unchanged (False); sign-off is a reviewed code change.",
+             _sign_off_line(report),
              _accounting_line(report), "",
              "| Criterion | Status |", "|---|---|"]
     lines += [f"| {a['id']} | {a['status']} |" for a in report["acceptance"]]

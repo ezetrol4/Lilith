@@ -699,7 +699,8 @@ Both positive runs have an operator host record, `lab5-v3-run1.host.txt` and `la
 - No lab code outside `controller/mailbox.py` calls `serve_one`, `dispatch` or `start_run`, so no mailbox driver exists.
 - The runner executes `DEFAULT_SCANNER` only (`ENABLED_MODES`) and refuses without controller observers.
 - Every LAB-5 host gate, isolation check, capture check, provenance check and fail-closed evidence path is unchanged.
-- `controller lab5` still runs no scan. Its report field `lab5_isolation_verified_constant` and the Markdown line "unchanged (False)" are literals in `controller/lab5.py`, so a LAB-5 bundle written after this change would still print False.
+- `controller lab5` still runs no scan and never assigns the constant.
+- Reporting correction (separate commit after the sign-off): `lab5_isolation_verified_constant` in `lab5-report.json`, and the matching Markdown line, now report the value the run found (`LAB5_ISOLATION_VERIFIED is True`, read once when the run is created). Before, they were literals that always said False. The verdict does not depend on it. The three `53809f9` bundles above were written under `False` and stay unchanged as historical evidence. The correction touches only `validation_lab/`, so the source digest changes again.
 
 Scans therefore stay impossible until LAB-6 lifts those refusals in a reviewed change, together with its prerequisites:
 - the run-end closing capture read (§4.9);
