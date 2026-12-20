@@ -64,8 +64,11 @@ READY_MAX_ATTEMPTS = 60
 _READY_IDENTITY = re.compile(r"^[1-9]\d*:\d+$")
 _RUN_ID = re.compile(r"^run-\d{8}T\d{6}Z-[0-9a-f]{8}$")
 # LAB-5 must record a verified isolation dry run before any scan may execute. Not a setting:
-# changing it is a reviewed code change (architecture.md §6.5, §11).
-LAB5_ISOLATION_VERIFIED = False
+# changing it is a reviewed code change (architecture.md §6.5, §11). Recorded (architecture §4.10):
+# infrastructure isolation only, evidence bound to commit 53809f9 (source digest 7d0961b9…7c93).
+# It lifts only `refuse_scans` (`start_run`); `controller run` and `python -m validation_lab run`
+# still refuse unconditionally until LAB-6 lifts them in a reviewed change.
+LAB5_ISOLATION_VERIFIED = True
 # Build order: certgen first (fixture and harness copy its output), then the rest.
 BUILD_TARGETS = ("certgen", "fixture", "harness", "capture")
 

@@ -829,7 +829,7 @@ class Lab5RunTest(Lab5Base):
         self.assertEqual([a["id"] for a in report["acceptance"]],
                          ["LAB-AC-1", "LAB-AC-2", "LAB-AC-3", "LAB-AC-11", "LAB-AC-13"])
         self.assertEqual((report["scans_executed"], report["lab5_isolation_verified_constant"]), (0, False))
-        self.assertFalse(lab_mod.LAB5_ISOLATION_VERIFIED)
+        self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, True)       # the recorded approval; the dry run never sets it
         # The harness ran only the probes and the seam tests, in order, after isolation was verified.
         self.assertEqual([c[4] if c[:4] == lab5_mod.PROBE else "seam" for c in self.docker.harness_commands],
                          ["isolation", "seam", "detector", "conformance"])
@@ -1203,16 +1203,53 @@ class Lab5SafetyInvariantTest(NoNetworkCase):
                 assigned = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets
                             if isinstance(t, ast.Name)}
                 self.assertNotIn("LAB5_ISOLATION_VERIFIED", assigned)
-        self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, False)
-        with self.assertRaises(lab_mod.ControllerRefused):
-            lab_mod.Controller(_manifest(), FakeDocker(tempfile.mkdtemp()), local_dir=tempfile.mkdtemp()).refuse_scans()
+        controller = lab_mod.Controller(_manifest(), FakeDocker(tempfile.mkdtemp()), local_dir=tempfile.mkdtemp())
+        with mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", False), self.assertRaises(lab_mod.ControllerRefused):
+            controller.refuse_scans()
+
+    def test_isolation_approval_is_recorded_once_as_a_literal(self):
+        # LAB-5 sign-off (architecture §4.10): exactly one module-level `LAB5_ISOLATION_VERIFIED = True`,
+        # in controller/lab.py; nothing else in the lab code assigns, rebinds or computes it.
+        assignments = []
+        for path in sorted(LAB.rglob("*.py")):
+            rel = path.relative_to(LAB).as_posix()
+            if rel.startswith("tests/"):
+                continue
+            for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+                targets = node.targets if isinstance(node, ast.Assign) else \
+                    [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else []
+                for target in targets:
+                    if (getattr(target, "id", None) or getattr(target, "attr", None)) == "LAB5_ISOLATION_VERIFIED":
+                        assignments.append((rel, type(node).__name__, ast.unparse(node.value) if node.value else None))
+        self.assertEqual(assignments, [("controller/lab.py", "Assign", "True")])
+        self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, True)
+        # The approval lifts only the controller's own refusal of `start_run`.
+        lab_mod.Controller(_manifest(), FakeDocker(tempfile.mkdtemp()), local_dir=tempfile.mkdtemp()).refuse_scans()
+
+    def test_approval_opens_no_scan_path(self):
+        # With the approval recorded, scans are still impossible: both `run` commands refuse
+        # unconditionally, and no lab code outside the mailbox module drives the mailbox or opens a
+        # run. Lifting any of these is LAB-6 work and needs its own reviewed change.
+        self.assertIs(lab_mod.LAB5_ISOLATION_VERIFIED, True)
+        callers = []
+        for path in sorted(LAB.rglob("*.py")):
+            rel = path.relative_to(LAB).as_posix()
+            if rel.startswith("tests/") or rel == "controller/mailbox.py":
+                continue
+            for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+                if isinstance(node, ast.Call):
+                    name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                    if name in ("serve_one", "dispatch", "start_run"):
+                        callers.append((rel, name))
+        self.assertEqual(callers, [])
 
     def test_controller_run_and_harness_run_stay_refused(self):
-        with mock.patch.object(cmain, "verify_frozen", lambda d: None):
-            self.assertEqual(cmain.main(["run"]), cmain.EXIT_REFUSED)
-        from validation_lab import __main__ as hmain
-        self.assertEqual(hmain.main(["run", str(_support.FIXTURES / "lab_manifest"), "--evidence",
-                                     tempfile.mkdtemp()]), hmain.EXIT_REFUSED)
+        with mock.patch.object(lab_mod, "LAB5_ISOLATION_VERIFIED", True):
+            with mock.patch.object(cmain, "verify_frozen", lambda d: None):
+                self.assertEqual(cmain.main(["run"]), cmain.EXIT_REFUSED)
+            from validation_lab import __main__ as hmain
+            self.assertEqual(hmain.main(["run", str(_support.FIXTURES / "lab_manifest"), "--evidence",
+                                         tempfile.mkdtemp()]), hmain.EXIT_REFUSED)
 
     def test_images_must_be_prepared_from_this_source_tree(self):
         local = Path(tempfile.mkdtemp())
